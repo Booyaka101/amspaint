@@ -123,3 +123,22 @@ def test_face_id_fbo_zero_edge_bleeding_across_high_contrast_ids() -> None:
         assert uid == -1 or 0 <= uid < len(mesh.faces)
     # Specifically verify no pixel on the left quad boundary leaked into [2..251] if we check face_colors pass too
     assert views[0].face_id_rgb.shape == (128, 128, 3)
+
+
+def test_z_up_views_keep_positive_z_at_top_of_image() -> None:
+    # Build two boxes: bottom slab (faces 0..11) at z=-0.6, top tip (faces 12..23) at z=+0.6
+    bot = trimesh.creation.box(extents=(0.5, 0.5, 0.4))
+    bot.apply_translation((0.0, 0.0, -0.5))
+    top = trimesh.creation.box(extents=(0.5, 0.5, 0.4))
+    top.apply_translation((0.0, 0.0, 0.5))
+    mesh = trimesh.util.concatenate([bot, top])
+
+    views = render_multiview(
+        mesh,
+        config=RenderConfig(num_views=4, image_size=128, up_axis="z"),
+    )
+    # In Z-up equatorial views (index 1 & 2), top box (+Z) must have smaller y pixel index (higher on image)
+    ys_top, _ = np.where(views[1].face_id_map >= 12)
+    ys_bot, _ = np.where((views[1].face_id_map >= 0) & (views[1].face_id_map < 12))
+    assert len(ys_top) > 0 and len(ys_bot) > 0
+    assert float(ys_top.mean()) < float(ys_bot.mean())

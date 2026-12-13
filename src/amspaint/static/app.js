@@ -1,1185 +1,2215 @@
 import * as THREE from 'three';
 import { OrbitControls } from '/static/vendor/OrbitControls.js';
 
-// State
+// ------------------------------------------------------------------
+// Studio State
+// ------------------------------------------------------------------
+
+const MAX_UNDO = 25;
+
 const state = {
   sessionId: null,
   presets: [],
   presetsBySeries: {},
+  samples: [],
   rack: [],
   brushSlot: 0,
-  mode: 'inspect', // 'inspect' | 'brush'
+  tool: 'select', // 'select' | 'fill' | 'brush' | 'height'
+  brushRadius: 5.0,
+  fillAngleDeg: 30,
+  fillSameColor: false,
+  numViews: 16,
   wireframe: false,
   turntable: false,
+  showPlate: true,
   hasPainted: false,
   meshMeta: null,
-  // Geometry buffers for fast Three.js coloring & brush hit testing
+  // Mesh geometry buffers (Z-up mm)
   nFaces: 0,
-  triPositions: null, // Float32Array (9 * F)
-  triCentroids: null, // Float32Array (3 * F)
-  faceSlots: null, // Int32Array (F)
-  faceRegions: null, // Int32Array (F)
-  meshRadius: 50,
-  pendingBrushFaces: new Set(),
+  triPositions: null, // Float32Array(9 * F)
+  triCentroids: null, // Float32Array(3 * F)
+  triNormals: null, // Float32Array(3 * F)
+  faceSlots: null, // Int32Array(F)
+  faceRegions: null, // Int32Array(F)
+  boundsMin: [0, 0, 0],
+  boundsMax: [60, 31, 48],
+  meshRadius: 45,
+  // Undo / Redo
+  undoStack: [],
+  redoStack: [],
+  // Brush interaction
   isBrushing: false,
+  brushChangedFaces: new Set(),
+  // Swap & Layer Clip
+  shadingMode: 'filaments', // 'filaments' | 'regions' | 'heatmap'
+  hoverRegionId: -1,
+  selectedRegionId: -1,
+  lastSwapSummary: null,
+  clipZMm: Infinity,
   optimizeTimer: null,
   activeJobSource: null,
 };
 
-// DOM references
+// ------------------------------------------------------------------
+// DOM Elements
+// ------------------------------------------------------------------
+
 const el = {
-  gpuPill: document.getElementById('gpu-pill'),
-  slicerPill: document.getElementById('slicer-pill'),
+  meshFileInput: document.getElementById('mesh-file-input'),
+  btnOpenMesh: document.getElementById('btn-open-mesh'),
+  sampleSelect: document.getElementById('sample-select'),
   projectFileInput: document.getElementById('project-file-input'),
+  btnLoadProject: document.getElementById('btn-load-project'),
   btnSaveProject: document.getElementById('btn-save-project'),
   btnExport3mf: document.getElementById('btn-export-3mf'),
+  btnShortcuts: document.getElementById('btn-shortcuts'),
+  btnCloseShortcuts: document.getElementById('btn-close-shortcuts'),
+  shortcutsPopover: document.getElementById('shortcuts-popover'),
   meshBadge: document.getElementById('mesh-badge'),
-  dropzone: document.getElementById('dropzone'),
-  meshFileInput: document.getElementById('mesh-file-input'),
-  sampleButtons: document.getElementById('sample-buttons'),
-  meshMeta: document.getElementById('mesh-meta'),
   metaFaces: document.getElementById('meta-faces'),
   metaDims: document.getElementById('meta-dims'),
-  metaWatertight: document.getElementById('meta-watertight'),
-  spoolList: document.getElementById('spool-list'),
+  metaWt: document.getElementById('meta-wt'),
+  viewportArea: document.getElementById('viewport-area'),
+  canvas: document.getElementById('viewport-canvas'),
+  dragOverlay: document.getElementById('drag-overlay'),
+  dockToolButtons: document.querySelectorAll('.dock-btn[data-tool]'),
+  toolContexts: document.querySelectorAll('.tool-ctx[data-for]'),
+  quickPalette: document.getElementById('quick-palette'),
+  fillAngle: document.getElementById('fill-angle'),
+  fillAngleVal: document.getElementById('fill-angle-val'),
+  fillSameColor: document.getElementById('fill-same-color'),
+  brushRadius: document.getElementById('brush-radius'),
+  brushRadiusVal: document.getElementById('brush-radius-val'),
+  heightZMin: document.getElementById('height-z-min'),
+  heightZMax: document.getElementById('height-z-max'),
+  btnApplyHeight: document.getElementById('btn-apply-height'),
+  btnUndo: document.getElementById('btn-undo'),
+  btnRedo: document.getElementById('btn-redo'),
+  btnWireframe: document.getElementById('btn-wireframe'),
+  btnTurntable: document.getElementById('btn-turntable'),
+  btnPlate: document.getElementById('btn-plate'),
+  btnResetView: document.getElementById('btn-reset-view'),
+  clipRange: document.getElementById('clip-layer-range'),
+  clipLayerVal: document.getElementById('clip-layer-val'),
+  clipMmVal: document.getElementById('clip-mm-val'),
+  btnClipReset: document.getElementById('btn-clip-reset'),
+  camIso: document.getElementById('cam-iso'),
+  camTop: document.getElementById('cam-top'),
+  camFront: document.getElementById('cam-front'),
+  camSide: document.getElementById('cam-side'),
+  shadingBtns: document.querySelectorAll('#shading-mode-bar .seg-btn'),
+  spoolCountTag: document.getElementById('spool-count-tag'),
+  rackPresetBtns: document.querySelectorAll('.btn-rack-preset'),
   btnAddSpool: document.getElementById('btn-add-spool'),
-  btnRemSpool: document.getElementById('btn-rem-spool'),
-  selectRackPreset: document.getElementById('select-rack-preset'),
-  btnLoadRack: document.getElementById('btn-load-rack'),
+  btnRemoveSpool: document.getElementById('btn-remove-spool'),
+  btnRackPresets: document.getElementById('btn-rack-presets'),
+  rackPopover: document.getElementById('rack-popover'),
+  rackPresetName: document.getElementById('rack-preset-name'),
   btnSaveRack: document.getElementById('btn-save-rack'),
-  paintElapsed: document.getElementById('paint-elapsed'),
+  rackSavedList: document.getElementById('rack-saved-list'),
+  spoolList: document.getElementById('spool-list'),
+  viewPresetBtns: document.querySelectorAll('#view-preset-group .seg-btn'),
   btnAutoPaint: document.getElementById('btn-auto-paint'),
-  progressPanel: document.getElementById('progress-panel'),
-  paintProgress: document.getElementById('paint-progress'),
-  paintStageLabel: document.getElementById('paint-stage-label'),
-  paintPctLabel: document.getElementById('paint-pct-label'),
-  errorBanner: document.getElementById('error-banner'),
-  btnResetRaw: document.getElementById('btn-reset-raw'),
+  paintProgressWrap: document.getElementById('paint-progress-wrap'),
+  paintProgressBar: document.getElementById('paint-progress-bar'),
+  paintStatusMsg: document.getElementById('paint-status-msg'),
+  optSummaryTag: document.getElementById('opt-summary-tag'),
+  kpiSwaps: document.getElementById('kpi-swaps'),
+  kpiPurge: document.getElementById('kpi-purge'),
+  kpiTime: document.getElementById('kpi-time'),
+  swapHistogram: document.getElementById('swap-histogram'),
+  histHoverReadout: document.getElementById('hist-hover-readout'),
   sliderPurge: document.getElementById('slider-purge'),
-  outPurge: document.getElementById('out-purge'),
-  selectLayerHeight: document.getElementById('select-layer-height'),
-  inputMinFaces: document.getElementById('input-min-faces'),
-  threeStage: document.getElementById('three-stage'),
-  viewportEmpty: document.getElementById('viewport-empty'),
-  btnModeInspect: document.getElementById('btn-mode-inspect'),
-  btnModeBrush: document.getElementById('btn-mode-brush'),
-  brushBar: document.getElementById('brush-bar'),
-  brushSwatches: document.getElementById('brush-swatches'),
-  sliderBrushRadius: document.getElementById('slider-brush-radius'),
-  btnToggleWire: document.getElementById('btn-toggle-wire'),
-  btnToggleTurntable: document.getElementById('btn-toggle-turntable'),
-  btnResetCam: document.getElementById('btn-reset-cam'),
-  inspectorCard: document.getElementById('inspector-card'),
-  inspectorTitle: document.getElementById('inspector-title'),
-  inspectorMeta: document.getElementById('inspector-meta'),
-  inspectorScores: document.getElementById('inspector-scores'),
-  btnCloseInspector: document.getElementById('btn-close-inspector'),
-  purgeHeadline: document.getElementById('purge-headline'),
-  hudSpools: document.getElementById('hud-spools'),
-  hudLayers: document.getElementById('hud-layers'),
-  hudGrams: document.getElementById('hud-grams'),
-  hudTime: document.getElementById('hud-time'),
+  sliderPurgeVal: document.getElementById('slider-purge-val'),
+  sliderLayerHeight: document.getElementById('slider-layer-height'),
+  layerHeightVal: document.getElementById('layer-height-val'),
+  sliderMinFaces: document.getElementById('slider-min-faces'),
+  minFacesVal: document.getElementById('min-faces-val'),
+  sliderFlushGrams: document.getElementById('slider-flush-grams'),
+  flushGramsVal: document.getElementById('flush-grams-val'),
+  spoolUsageList: document.getElementById('spool-usage-list'),
+  btnResetRaw: document.getElementById('btn-reset-raw'),
+  regionSummaryTag: document.getElementById('region-summary-tag'),
+  regionInfo: document.getElementById('region-info'),
+  regionRecolorStrip: document.getElementById('region-recolor-strip'),
+  siglipBars: document.getElementById('siglip-bars'),
+  gpuDot: document.getElementById('gpu-dot'),
+  gpuStatusText: document.getElementById('gpu-status-text'),
+  slicerStatusText: document.getElementById('slicer-status-text'),
+  statusHint: document.getElementById('status-hint'),
+  statusSwapLine: document.getElementById('status-swap-line'),
+  toastContainer: document.getElementById('toast-container'),
 };
 
-// Three.js scene setup
-const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(42, 1, 0.1, 5000);
-camera.position.set(120, 95, 135);
+// ------------------------------------------------------------------
+// Helpers: Range Progress CSS, Colors, Toasts
+// ------------------------------------------------------------------
 
-const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-renderer.outputColorSpace = THREE.SRGBColorSpace;
-renderer.toneMapping = THREE.ACESFilmicToneMapping;
-renderer.toneMappingExposure = 1.05;
-el.threeStage.appendChild(renderer.domElement);
-
-const controls = new OrbitControls(camera, renderer.domElement);
-controls.enableDamping = true;
-controls.dampingFactor = 0.08;
-controls.target.set(0, 25, 0);
-
-// Studio 3-point lighting
-scene.add(new THREE.AmbientLight(0xdbeafe, 0.72));
-const hemiLight = new THREE.HemisphereLight(0xf8fafc, 0x1e293b, 0.65);
-scene.add(hemiLight);
-const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
-keyLight.position.set(140, 220, 160);
-scene.add(keyLight);
-const fillLight = new THREE.DirectionalLight(0x93c5fd, 0.55);
-fillLight.position.set(-150, 90, -110);
-scene.add(fillLight);
-const rimLight = new THREE.DirectionalLight(0xfde68a, 0.35);
-rimLight.position.set(0, -80, -160);
-scene.add(rimLight);
-
-// Bambu 256x256mm virtual build plate grid
-const buildPlateGroup = new THREE.Group();
-const gridHelper = new THREE.GridHelper(256, 16, 0x38bdf8, 0x1e293b);
-gridHelper.material.opacity = 0.45;
-gridHelper.material.transparent = true;
-buildPlateGroup.add(gridHelper);
-
-const plateGeo = new THREE.PlaneGeometry(256, 256);
-const plateMat = new THREE.MeshBasicMaterial({
-  color: 0x0d1422,
-  transparent: true,
-  opacity: 0.45,
-  side: THREE.DoubleSide,
-  depthWrite: false,
-});
-const plateMesh = new THREE.Mesh(plateGeo, plateMat);
-plateMesh.rotation.x = -Math.PI / 2;
-plateMesh.position.y = -0.05;
-buildPlateGroup.add(plateMesh);
-scene.add(buildPlateGroup);
-
-// Container for active 3D print mesh (rotated -90 deg X so Z-up STL/3MF stands Y-up)
-const modelGroup = new THREE.Group();
-modelGroup.rotation.x = -Math.PI / 2;
-scene.add(modelGroup);
-
-let solidMesh = null;
-let wireMesh = null;
-
-const raycaster = new THREE.Raycaster();
-const pointerNDC = new THREE.Vector2();
-
-function resizeViewport() {
-  const rect = el.threeStage.getBoundingClientRect();
-  const w = Math.max(1, Math.floor(rect.width));
-  const h = Math.max(1, Math.floor(rect.height));
-  camera.aspect = w / h;
-  camera.updateProjectionMatrix();
-  renderer.setSize(w, h, false);
-}
-window.addEventListener('resize', resizeViewport);
-new ResizeObserver(resizeViewport).observe(el.threeStage);
-resizeViewport();
-
-function animate() {
-  requestAnimationFrame(animate);
-  if (state.turntable && solidMesh) {
-    modelGroup.rotation.z += 0.005;
-  }
-  controls.update();
-  renderer.render(scene, camera);
-}
-animate();
-
-// Helpers
-function showError(msg) {
-  if (!msg) {
-    el.errorBanner.hidden = true;
-    el.errorBanner.textContent = '';
-    return;
-  }
-  el.errorBanner.hidden = false;
-  el.errorBanner.textContent = msg;
+function syncRangeProgress(input) {
+  if (!input) return;
+  const min = parseFloat(input.min || '0');
+  const max = parseFloat(input.max || '100');
+  const val = parseFloat(input.value || '0');
+  const pct = max > min ? Math.max(0, Math.min(100, ((val - min) / (max - min)) * 100)) : 0;
+  input.style.setProperty('--control-progress', `${pct.toFixed(1)}%`);
 }
 
-function hexToRgbLinear(hex) {
-  const clean = (hex || '#94A3B8').replace('#', '');
-  const r = parseInt(clean.slice(0, 2), 16) / 255;
-  const g = parseInt(clean.slice(2, 4), 16) / 255;
-  const b = parseInt(clean.slice(4, 6), 16) / 255;
-  const c = new THREE.Color(r, g, b);
-  return [c.r, c.g, c.b];
+function syncAllRanges() {
+  document.querySelectorAll('input[type="range"]').forEach(syncRangeProgress);
 }
 
-function amsLabel(idx) {
-  const unit = String.fromCharCode(65 + Math.floor(idx / 4));
-  const bay = (idx % 4) + 1;
+function showToast(message, isError = false) {
+  const node = document.createElement('div');
+  node.className = `toast${isError ? ' error' : ''}`;
+  node.textContent = message;
+  el.toastContainer.appendChild(node);
+  setTimeout(() => node.remove(), isError ? 5200 : 3200);
+}
+
+function setStatusHint(text) {
+  el.statusHint.textContent = text;
+}
+
+function amsBayLabel(slotIdx) {
+  const unit = String.fromCharCode(65 + Math.floor(slotIdx / 4));
+  const bay = (slotIdx % 4) + 1;
   return `${unit}${bay}`;
 }
 
-function buildPresetSelectHtml(selectedPresetId) {
-  const parts = ['<option value="">Custom Color</option>'];
-  for (const [series, items] of Object.entries(state.presetsBySeries)) {
-    parts.push(`<optgroup label="${escapeHtml(series)}">`);
-    for (const p of items) {
-      const sel = p.id === selectedPresetId ? ' selected' : '';
-      parts.push(`<option value="${escapeHtml(p.id)}"${sel}>${escapeHtml(p.name)}</option>`);
-    }
-    parts.push('</optgroup>');
+function hexToRgbFloat(hex) {
+  const m = /^#?([0-9a-f]{6})$/i.exec((hex || '').trim());
+  if (!m) return [0.75, 0.77, 0.8];
+  const n = parseInt(m[1], 16);
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+}
+
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(sec || 0));
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m < 60) return `${m}m ${rem}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m`;
+}
+
+// ------------------------------------------------------------------
+// Three.js Z-Up Studio Viewport (PEI Plate + Softbox IBL + PLA Shading)
+// ------------------------------------------------------------------
+
+let renderer;
+let scene;
+let camera;
+let controls;
+let meshGroup;
+let mainMesh = null;
+let wireMesh = null;
+let plateGroup;
+let cursorRing;
+let heightBandGroup;
+let clipPlane;
+const raycaster = new THREE.Raycaster();
+const pointerNDC = new THREE.Vector2();
+const zUnit = new THREE.Vector3(0, 0, 1);
+const _tmpNormal = new THREE.Vector3();
+const _tmpPos = new THREE.Vector3();
+
+function createStudioEnvironment(webglRenderer) {
+  const pmrem = new THREE.PMREMGenerator(webglRenderer);
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color(0x1f2126);
+
+  const addPanel = (color, intensity, pos, scale) => {
+    const geom = new THREE.PlaneGeometry(1, 1);
+    const mat = new THREE.MeshBasicMaterial({
+      color: new THREE.Color(color).multiplyScalar(intensity),
+      side: THREE.DoubleSide,
+    });
+    const m = new THREE.Mesh(geom, mat);
+    m.position.set(pos[0], pos[1], pos[2]);
+    m.lookAt(0, 0, 0);
+    m.scale.set(scale[0], scale[1], 1);
+    envScene.add(m);
+  };
+
+  addPanel(0xffffff, 2.4, [0, 0, 14], [18, 18]);
+  addPanel(0xdbe8ff, 1.4, [-14, -8, 6], [12, 10]);
+  addPanel(0xfff1de, 1.3, [14, 10, 5], [12, 10]);
+  addPanel(0x525866, 0.8, [0, 16, 2], [20, 8]);
+
+  const rt = pmrem.fromScene(envScene, 0.04);
+  pmrem.dispose();
+  return rt.texture;
+}
+
+function buildBambuPeiPlateGroup() {
+  const group = new THREE.Group();
+  const sizePx = 1024;
+  const cvs = document.createElement('canvas');
+  cvs.width = sizePx;
+  cvs.height = sizePx;
+  const ctx = cvs.getContext('2d');
+
+  // Matte dark slate textured PEI base
+  ctx.fillStyle = '#202329';
+  ctx.fillRect(0, 0, sizePx, sizePx);
+
+  // Subtle deterministic PEI powder grain
+  let seed = 1337;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  for (let i = 0; i < 9000; i += 1) {
+    const x = nextRand() * sizePx;
+    const y = nextRand() * sizePx;
+    const lum = nextRand() > 0.5 ? 'rgba(255,255,255,0.028)' : 'rgba(0,0,0,0.06)';
+    ctx.fillStyle = lum;
+    ctx.fillRect(x, y, 2, 2);
   }
-  return parts.join('');
+
+  const mmToPx = sizePx / 256.0;
+  // 10mm minor grid
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.045)';
+  ctx.lineWidth = 1;
+  for (let mm = 0; mm <= 256; mm += 10) {
+    const p = Math.round(mm * mmToPx) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, sizePx);
+    ctx.moveTo(0, p);
+    ctx.lineTo(sizePx, p);
+    ctx.stroke();
+  }
+
+  // 50mm major grid centered around (128, 128)
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.11)';
+  ctx.lineWidth = 1.5;
+  for (let offset = -100; offset <= 100; offset += 50) {
+    const p = Math.round((128 + offset) * mmToPx) + 0.5;
+    ctx.beginPath();
+    ctx.moveTo(p, 0);
+    ctx.lineTo(p, sizePx);
+    ctx.moveTo(0, p);
+    ctx.lineTo(sizePx, p);
+    ctx.stroke();
+  }
+
+  // Center axis crosshairs
+  const c = sizePx * 0.5;
+  ctx.strokeStyle = 'rgba(0, 174, 66, 0.42)';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(c - 32, c);
+  ctx.lineTo(c + 32, c);
+  ctx.moveTo(c, c - 32);
+  ctx.lineTo(c, c + 32);
+  ctx.stroke();
+
+  // Outer calibration border + Bambu PEI bed label
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(4, 4, sizePx - 8, sizePx - 8);
+
+  ctx.fillStyle = 'rgba(220, 224, 232, 0.36)';
+  ctx.font = '600 22px monospace';
+  ctx.fillText('256 x 256 mm  PEI', 22, sizePx - 24);
+  ctx.fillStyle = 'rgba(220, 76, 70, 0.72)';
+  ctx.fillText('X+', 26, sizePx - 56);
+  ctx.fillStyle = 'rgba(0, 174, 66, 0.72)';
+  ctx.fillText('Y+', 64, sizePx - 56);
+
+  const tex = new THREE.CanvasTexture(cvs);
+  tex.anisotropy = 8;
+  tex.colorSpace = THREE.SRGBColorSpace;
+
+  const bedMesh = new THREE.Mesh(
+    new THREE.PlaneGeometry(256, 256),
+    new THREE.MeshStandardMaterial({
+      map: tex,
+      roughness: 0.78,
+      metalness: 0.12,
+    })
+  );
+  bedMesh.receiveShadow = true;
+  group.add(bedMesh);
+
+  // Thin metallic bezel beneath the PEI plate
+  const frame = new THREE.Mesh(
+    new THREE.BoxGeometry(260, 260, 1.6),
+    new THREE.MeshStandardMaterial({
+      color: 0x181a1f,
+      roughness: 0.55,
+      metalness: 0.45,
+    })
+  );
+  frame.position.z = -0.95;
+  group.add(frame);
+
+  return group;
 }
 
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
-}
+function setupStudioScene() {
+  renderer = new THREE.WebGLRenderer({ canvas: el.canvas, antialias: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.06;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.localClippingEnabled = true;
 
-function renderBrushSwatches() {
-  el.brushSwatches.innerHTML = '';
-  state.rack.forEach((slot, idx) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'brush-swatch' + (state.brushSlot === idx ? ' selected' : '');
-    btn.style.background = slot.color_hex;
-    btn.title = `${amsLabel(idx)}: ${slot.name} (${slot.filament_type})`;
-    btn.addEventListener('click', () => {
-      state.brushSlot = idx;
-      renderBrushSwatches();
-      renderRack();
-    });
-    el.brushSwatches.appendChild(btn);
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x18191d);
+  scene.environment = createStudioEnvironment(renderer);
+
+  camera = new THREE.PerspectiveCamera(38, 1, 0.2, 4000);
+  camera.up.set(0, 0, 1); // True CAD Z-up coordinate system
+  camera.position.set(92, -108, 72);
+
+  controls = new OrbitControls(camera, el.canvas);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.08;
+  controls.minDistance = 8;
+  controls.maxDistance = 900;
+
+  // Neutral calibrated 3-point + hemisphere studio rig
+  const hemi = new THREE.HemisphereLight(0xf3f5f8, 0x262930, 0.42);
+  scene.add(hemi);
+
+  const keyLight = new THREE.DirectionalLight(0xffffff, 1.25);
+  keyLight.position.set(110, -130, 175);
+  keyLight.castShadow = true;
+  keyLight.shadow.mapSize.set(1024, 1024);
+  keyLight.shadow.camera.near = 20;
+  keyLight.shadow.camera.far = 500;
+  keyLight.shadow.camera.left = -95;
+  keyLight.shadow.camera.right = 95;
+  keyLight.shadow.camera.top = 95;
+  keyLight.shadow.camera.bottom = -95;
+  keyLight.shadow.bias = -0.0008;
+  scene.add(keyLight);
+
+  const rimLight = new THREE.DirectionalLight(0xd2e1ff, 0.55);
+  rimLight.position.set(-120, 130, 95);
+  scene.add(rimLight);
+
+  const fillLight = new THREE.DirectionalLight(0xfff1df, 0.36);
+  fillLight.position.set(95, 110, -40);
+  scene.add(fillLight);
+
+  clipPlane = new THREE.Plane(new THREE.Vector3(0, 0, -1), 10000);
+
+  plateGroup = buildBambuPeiPlateGroup();
+  scene.add(plateGroup);
+
+  meshGroup = new THREE.Group();
+  scene.add(meshGroup);
+
+  // 3D surface cursor ring for Brush & Smart Fill
+  const ringGeom = new THREE.RingGeometry(0.86, 1.0, 48);
+  const ringMat = new THREE.MeshBasicMaterial({
+    color: 0x00c44b,
+    side: THREE.DoubleSide,
+    depthTest: true,
+    transparent: true,
+    opacity: 0.92,
   });
+  cursorRing = new THREE.Mesh(ringGeom, ringMat);
+  cursorRing.visible = false;
+  scene.add(cursorRing);
+
+  // Height-range visual band helper
+  heightBandGroup = buildHeightBandHelper();
+  heightBandGroup.visible = false;
+  scene.add(heightBandGroup);
+
+  const onResize = () => {
+    const rect = el.viewportArea.getBoundingClientRect();
+    const w = Math.max(1, Math.floor(rect.width));
+    const h = Math.max(1, Math.floor(rect.height));
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    renderer.setSize(w, h, false);
+  };
+  new ResizeObserver(onResize).observe(el.viewportArea);
+  onResize();
+
+  const tick = () => {
+    requestAnimationFrame(tick);
+    if (state.turntable && mainMesh && !state.isBrushing) {
+      controls.autoRotate = true;
+      controls.autoRotateSpeed = 1.6;
+    } else {
+      controls.autoRotate = false;
+    }
+    controls.update();
+    renderer.render(scene, camera);
+  };
+  tick();
 }
 
-function renderRack() {
-  el.spoolList.innerHTML = '';
-  const n = state.rack.length;
-  document.querySelectorAll('.rack-size-btn').forEach((b) => {
-    b.classList.toggle('btn-active', Number(b.dataset.slots) === n);
+function buildHeightBandHelper() {
+  const grp = new THREE.Group();
+  const planeGeom = new THREE.PlaneGeometry(1, 1);
+  const mat = new THREE.MeshBasicMaterial({
+    color: 0x00ae42,
+    transparent: true,
+    opacity: 0.18,
+    side: THREE.DoubleSide,
+    depthWrite: false,
   });
-  el.btnAddSpool.disabled = n >= 16;
-  el.btnRemSpool.disabled = n <= 1;
+  const bot = new THREE.Mesh(planeGeom, mat);
+  const top = new THREE.Mesh(planeGeom, mat);
+  const box = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
+    new THREE.LineBasicMaterial({ color: 0x00c44b, transparent: true, opacity: 0.72 })
+  );
+  grp.userData = { bot, top, box };
+  grp.add(bot, top, box);
+  return grp;
+}
 
-  state.rack.forEach((slot, idx) => {
-    slot.slot_index = idx;
-    const card = document.createElement('div');
-    card.className = 'spool-card' + (state.mode === 'brush' && state.brushSlot === idx ? ' active-brush' : '');
+function updateHeightBandVisual() {
+  if (!heightBandGroup) return;
+  if (state.tool !== 'height' || !mainMesh) {
+    heightBandGroup.visible = false;
+    return;
+  }
+  const zFloor = state.boundsMin[2];
+  const zSpan = Math.max(1, state.boundsMax[2] - zFloor);
+  const lo = Math.max(0, Math.min(parseFloat(el.heightZMin.value || '0'), zSpan));
+  const hi = Math.max(0, Math.min(parseFloat(el.heightZMax.value || '0'), zSpan));
+  const z0 = zFloor + Math.min(lo, hi);
+  const z1 = zFloor + Math.max(lo, hi);
+  const h = Math.max(0.15, z1 - z0);
 
-    const top = document.createElement('div');
-    top.className = 'spool-top';
+  const w = Math.max(12, (state.boundsMax[0] - state.boundsMin[0]) * 1.25);
+  const d = Math.max(12, (state.boundsMax[1] - state.boundsMin[1]) * 1.25);
+  const cx = 0.5 * (state.boundsMin[0] + state.boundsMax[0]);
+  const cy = 0.5 * (state.boundsMin[1] + state.boundsMax[1]);
 
-    const bay = document.createElement('span');
-    bay.className = 'spool-bay';
-    bay.textContent = amsLabel(idx);
+  const { bot, top, box } = heightBandGroup.userData;
+  bot.scale.set(w, d, 1);
+  bot.position.set(cx, cy, z0);
+  top.scale.set(w, d, 1);
+  top.position.set(cx, cy, z1);
+  box.scale.set(w, d, h);
+  box.position.set(cx, cy, 0.5 * (z0 + z1));
+  heightBandGroup.visible = true;
+}
 
-    const colorInput = document.createElement('input');
-    colorInput.type = 'color';
-    colorInput.className = 'spool-color';
-    colorInput.value = slot.color_hex;
-    colorInput.title = 'Pick spool color';
-    colorInput.addEventListener('input', (e) => {
-      slot.color_hex = e.target.value.toUpperCase();
-      slot.preset_id = null;
-      presetSel.value = '';
-      recolorMeshFromSlots();
-      renderBrushSwatches();
-    });
-    colorInput.addEventListener('change', () => syncRackToServer());
+// Fast spatial-hashed crease-aware smooth normals for silky PLA look without blurring sharp CAD corners
+function computeCreaseSmoothNormals(triPositions, triNormals, angleDeg = 42.0) {
+  const nVerts = triPositions.length / 3;
+  const outNormals = new Float32Array(triPositions.length);
+  const cosLimit = Math.cos((angleDeg * Math.PI) / 180.0);
 
-    const presetSel = document.createElement('select');
-    presetSel.innerHTML = buildPresetSelectHtml(slot.preset_id);
-    presetSel.addEventListener('change', (e) => {
-      const pid = e.target.value;
-      const found = state.presets.find((p) => p.id === pid);
-      if (found) {
-        slot.preset_id = found.id;
-        slot.name = found.name;
-        slot.vendor = found.vendor;
-        slot.filament_type = found.filament_type;
-        slot.filament_settings_id = found.filament_settings_id;
-        slot.color_hex = found.color_hex;
-        slot.nozzle_temp_c = found.nozzle_temp_c;
-        slot.bed_temp_c = found.bed_temp_c;
-        slot.flush_multiplier = found.flush_multiplier;
-        colorInput.value = found.color_hex;
-        matBadge.textContent = found.series.includes('Silk') ? 'Silk' : found.filament_type;
-        recolorMeshFromSlots();
-        renderBrushSwatches();
-        syncRackToServer();
+  // Quantize vertex coordinates (0.0005 mm grid) into spatial map -> list of face indices
+  const buckets = new Map();
+  const invStep = 2000.0;
+  for (let v = 0; v < nVerts; v += 1) {
+    const qx = Math.round(triPositions[v * 3] * invStep);
+    const qy = Math.round(triPositions[v * 3 + 1] * invStep);
+    const qz = Math.round(triPositions[v * 3 + 2] * invStep);
+    const key = `${qx},${qy},${qz}`;
+    let list = buckets.get(key);
+    if (!list) {
+      list = [v];
+      buckets.set(key, list);
+    } else {
+      list.push(v);
+    }
+  }
+
+  for (let v = 0; v < nVerts; v += 1) {
+    const f = (v / 3) | 0;
+    const fnx = triNormals[f * 3];
+    const fny = triNormals[f * 3 + 1];
+    const fnz = triNormals[f * 3 + 2];
+    const qx = Math.round(triPositions[v * 3] * invStep);
+    const qy = Math.round(triPositions[v * 3 + 1] * invStep);
+    const qz = Math.round(triPositions[v * 3 + 2] * invStep);
+    const list = buckets.get(`${qx},${qy},${qz}`);
+
+    let sx = 0;
+    let sy = 0;
+    let sz = 0;
+    if (list && list.length > 1) {
+      for (let i = 0; i < list.length; i += 1) {
+        const ov = list[i];
+        const of = (ov / 3) | 0;
+        const onx = triNormals[of * 3];
+        const ony = triNormals[of * 3 + 1];
+        const onz = triNormals[of * 3 + 2];
+        if (fnx * onx + fny * ony + fnz * onz >= cosLimit) {
+          sx += onx;
+          sy += ony;
+          sz += onz;
+        }
       }
-    });
-
-    const matBadge = document.createElement('span');
-    matBadge.className = 'material-badge';
-    matBadge.textContent = (slot.filament_settings_id || '').includes('Silk')
-      ? 'Silk'
-      : slot.filament_type || 'PLA';
-
-    top.append(bay, colorInput, presetSel, matBadge);
-
-    const bottom = document.createElement('div');
-    bottom.className = 'spool-bottom';
-
-    const promptInput = document.createElement('input');
-    promptInput.type = 'text';
-    promptInput.placeholder = 'Semantic prompt (e.g. scales, wings, eyes)';
-    promptInput.value = slot.prompt || '';
-    promptInput.addEventListener('input', (e) => {
-      slot.prompt = e.target.value;
-    });
-    promptInput.addEventListener('change', () => syncRackToServer());
-
-    const refLabel = document.createElement('label');
-    refLabel.className = 'ref-btn' + (slot.reference_image_b64 ? ' has-ref' : '');
-    refLabel.title = slot.reference_image_b64
-      ? 'Reference image attached (click to replace)'
-      : 'Attach optional reference image';
-    if (slot.reference_image_b64) {
-      const thumb = document.createElement('img');
-      thumb.className = 'ref-thumb';
-      thumb.src = slot.reference_image_b64;
-      thumb.alt = 'Ref';
-      refLabel.appendChild(thumb);
+    } else {
+      sx = fnx;
+      sy = fny;
+      sz = fnz;
     }
-    const refText = document.createElement('span');
-    refText.textContent = slot.reference_image_b64 ? 'Ref' : '+Img';
-    refLabel.appendChild(refText);
 
-    const refInput = document.createElement('input');
-    refInput.type = 'file';
-    refInput.accept = 'image/*';
-    refInput.className = 'visually-hidden';
-    refInput.addEventListener('change', (e) => {
-      const file = e.target.files?.[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        slot.reference_image_b64 = reader.result;
-        renderRack();
-        syncRackToServer();
-      };
-      reader.readAsDataURL(file);
-    });
-    refLabel.appendChild(refInput);
-
-    bottom.append(promptInput, refLabel);
-    card.append(top, bottom);
-    el.spoolList.appendChild(card);
-  });
-
-  renderBrushSwatches();
+    const len = Math.hypot(sx, sy, sz) || 1.0;
+    outNormals[v * 3] = sx / len;
+    outNormals[v * 3 + 1] = sy / len;
+    outNormals[v * 3 + 2] = sz / len;
+  }
+  return outNormals;
 }
 
-async function syncRackToServer() {
-  if (!state.sessionId) return;
-  try {
-    await fetch(`/api/session/${state.sessionId}/rack`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Studio Rack', slots: state.rack }),
-    });
-  } catch (err) {
-    console.warn('Rack sync failed:', err);
-  }
-}
+function buildGeometryFromBinary(buf) {
+  const hdr = new Int32Array(buf, 0, 4);
+  const nVerts = hdr[0];
+  const nFaces = hdr[1];
 
-async function setRackSize(count) {
-  const clamped = Math.max(1, Math.min(16, count));
-  try {
-    const res = await fetch(`/api/presets?slots=${clamped}`);
-    const data = await res.json();
-    const defaults = data.default_rack.slots;
-    const next = [];
-    for (let i = 0; i < clamped; i++) {
-      if (i < state.rack.length) {
-        next.push({ ...state.rack[i], slot_index: i });
-      } else {
-        next.push({ ...defaults[i], slot_index: i });
-      }
-    }
-    state.rack = next;
-    if (state.brushSlot >= clamped) state.brushSlot = 0;
-    renderRack();
-    recolorMeshFromSlots();
-    syncRackToServer();
-  } catch (err) {
-    showError(`Failed to resize rack: ${err.message}`);
-  }
-}
+  const vBytes = nVerts * 12;
+  const fBytes = nFaces * 12;
+  const sBytes = nFaces * 4;
 
-// Geometry & Three.js rendering
-function clearThreeMesh() {
-  if (solidMesh) {
-    solidMesh.geometry.dispose();
-    solidMesh.material.dispose();
-    modelGroup.remove(solidMesh);
-    solidMesh = null;
-  }
-  if (wireMesh) {
-    wireMesh.geometry.dispose();
-    wireMesh.material.dispose();
-    modelGroup.remove(wireMesh);
-    wireMesh = null;
-  }
-}
+  const verts = new Float32Array(buf, 16, nVerts * 3);
+  const faces = new Uint32Array(buf, 16 + vBytes, nFaces * 3);
+  const slots = new Int32Array(buf, 16 + vBytes + fBytes, nFaces);
+  const regions = new Int32Array(buf, 16 + vBytes + fBytes + sBytes, nFaces);
 
-function buildNonIndexedMesh(verticesF32, facesU32, faceSlotsI32, faceRegionsI32) {
-  clearThreeMesh();
-  const nFaces = Math.floor(facesU32.length / 3);
-  state.nFaces = nFaces;
-  state.faceSlots = faceSlotsI32;
-  state.faceRegions = faceRegionsI32;
+  const triPositions = new Float32Array(nFaces * 9);
+  const triCentroids = new Float32Array(nFaces * 3);
+  const triNormals = new Float32Array(nFaces * 3);
+  const triColors = new Float32Array(nFaces * 9);
 
-  const positions = new Float32Array(nFaces * 9);
-  const centroids = new Float32Array(nFaces * 3);
+  let minX = Infinity;
+  let minY = Infinity;
+  let minZ = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxZ = -Infinity;
 
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (let f = 0; f < nFaces; f += 1) {
+    const i0 = faces[f * 3];
+    const i1 = faces[f * 3 + 1];
+    const i2 = faces[f * 3 + 2];
 
-  for (let f = 0; f < nFaces; f++) {
-    const i0 = facesU32[f * 3] * 3;
-    const i1 = facesU32[f * 3 + 1] * 3;
-    const i2 = facesU32[f * 3 + 2] * 3;
-
-    const x0 = verticesF32[i0], y0 = verticesF32[i0 + 1], z0 = verticesF32[i0 + 2];
-    const x1 = verticesF32[i1], y1 = verticesF32[i1 + 1], z1 = verticesF32[i1 + 2];
-    const x2 = verticesF32[i2], y2 = verticesF32[i2 + 1], z2 = verticesF32[i2 + 2];
+    const x0 = verts[i0 * 3];
+    const y0 = verts[i0 * 3 + 1];
+    const z0 = verts[i0 * 3 + 2];
+    const x1 = verts[i1 * 3];
+    const y1 = verts[i1 * 3 + 1];
+    const z1 = verts[i1 * 3 + 2];
+    const x2 = verts[i2 * 3];
+    const y2 = verts[i2 * 3 + 1];
+    const z2 = verts[i2 * 3 + 2];
 
     const p = f * 9;
-    positions[p] = x0; positions[p + 1] = y0; positions[p + 2] = z0;
-    positions[p + 3] = x1; positions[p + 4] = y1; positions[p + 5] = z1;
-    positions[p + 6] = x2; positions[p + 7] = y2; positions[p + 8] = z2;
+    triPositions[p] = x0;
+    triPositions[p + 1] = y0;
+    triPositions[p + 2] = z0;
+    triPositions[p + 3] = x1;
+    triPositions[p + 4] = y1;
+    triPositions[p + 5] = z1;
+    triPositions[p + 6] = x2;
+    triPositions[p + 7] = y2;
+    triPositions[p + 8] = z2;
 
     const c = f * 3;
-    centroids[c] = (x0 + x1 + x2) / 3;
-    centroids[c + 1] = (y0 + y1 + y2) / 3;
-    centroids[c + 2] = (z0 + z1 + z2) / 3;
+    triCentroids[c] = (x0 + x1 + x2) / 3;
+    triCentroids[c + 1] = (y0 + y1 + y2) / 3;
+    triCentroids[c + 2] = (z0 + z1 + z2) / 3;
 
-    minX = Math.min(minX, x0, x1, x2); maxX = Math.max(maxX, x0, x1, x2);
-    minY = Math.min(minY, y0, y1, y2); maxY = Math.max(maxY, y0, y1, y2);
-    minZ = Math.min(minZ, z0, z1, z2); maxZ = Math.max(maxZ, z0, z1, z2);
+    const ax = x1 - x0;
+    const ay = y1 - y0;
+    const az = z1 - z0;
+    const bx = x2 - x0;
+    const by = y2 - y0;
+    const bz = z2 - z0;
+    const nx = ay * bz - az * by;
+    const ny = az * bx - ax * bz;
+    const nz = ax * by - ay * bx;
+    const nLen = Math.hypot(nx, ny, nz) || 1.0;
+    triNormals[c] = nx / nLen;
+    triNormals[c + 1] = ny / nLen;
+    triNormals[c + 2] = nz / nLen;
+
+    minX = Math.min(minX, x0, x1, x2);
+    minY = Math.min(minY, y0, y1, y2);
+    minZ = Math.min(minZ, z0, z1, z2);
+    maxX = Math.max(maxX, x0, x1, x2);
+    maxY = Math.max(maxY, y0, y1, y2);
+    maxZ = Math.max(maxZ, z0, z1, z2);
   }
 
-  state.triPositions = positions;
-  state.triCentroids = centroids;
+  state.nFaces = nFaces;
+  state.triPositions = triPositions;
+  state.triCentroids = triCentroids;
+  state.triNormals = triNormals;
+  state.faceSlots = new Int32Array(slots);
+  state.faceRegions = new Int32Array(regions);
+  state.boundsMin = [minX, minY, minZ];
+  state.boundsMax = [maxX, maxY, maxZ];
+  state.meshRadius = Math.max(
+    5,
+    0.5 * Math.hypot(maxX - minX, maxY - minY, maxZ - minZ)
+  );
 
-  const colors = new Float32Array(nFaces * 9);
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  geo.computeVertexNormals();
-  geo.computeBoundingSphere();
+  // Dispose old mesh resources cleanly
+  while (meshGroup.children.length > 0) {
+    const child = meshGroup.children.pop();
+    if (child.geometry) child.geometry.dispose();
+    if (child.material) child.material.dispose();
+  }
 
-  // Position model centered on XY and resting at Y=0 in Three.js world space
-  const cx = 0.5 * (minX + maxX);
-  const cy = 0.5 * (minY + maxY);
-  const spanX = maxX - minX;
-  const spanY = maxY - minY;
-  const spanZ = maxZ - minZ;
-  state.meshRadius = Math.max(1, 0.5 * Math.hypot(spanX, spanY, spanZ));
-
-  modelGroup.position.set(-cx, -minZ, cy);
-  modelGroup.rotation.z = 0;
+  const smoothNormals = computeCreaseSmoothNormals(triPositions, triNormals, 42.0);
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(triPositions, 3));
+  geom.setAttribute('normal', new THREE.BufferAttribute(smoothNormals, 3));
+  geom.setAttribute('color', new THREE.BufferAttribute(triColors, 3));
+  geom.computeBoundingSphere();
 
   const mat = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    roughness: 0.42,
-    metalness: 0.06,
+    roughness: 0.46,
+    metalness: 0.04,
+    envMapIntensity: 0.65,
     side: THREE.DoubleSide,
-    flatShading: true,
+    clippingPlanes: [clipPlane],
+    clipShadows: true,
   });
 
-  solidMesh = new THREE.Mesh(geo, mat);
-  modelGroup.add(solidMesh);
+  mainMesh = new THREE.Mesh(geom, mat);
+  mainMesh.castShadow = true;
+  mainMesh.receiveShadow = true;
+  meshGroup.add(mainMesh);
 
   const wireMat = new THREE.MeshBasicMaterial({
-    color: 0x05080f,
+    color: 0xffffff,
     wireframe: true,
     transparent: true,
-    opacity: 0.25,
-    polygonOffset: true,
-    polygonOffsetFactor: -1,
+    opacity: 0.11,
+    clippingPlanes: [clipPlane],
   });
-  wireMesh = new THREE.Mesh(geo, wireMat);
+  wireMesh = new THREE.Mesh(geom, wireMat);
   wireMesh.visible = state.wireframe;
-  modelGroup.add(wireMesh);
+  meshGroup.add(wireMesh);
 
-  recolorMeshFromSlots();
-  el.viewportEmpty.hidden = true;
-  resetCameraView(spanX, spanY, spanZ);
+  // Seat build plate right at mesh base Z and scale height inputs
+  plateGroup.position.set(0, 0, minZ - 0.04);
+  el.heightZMin.value = '0.0';
+  el.heightZMax.value = Math.min(12, Math.max(2, (maxZ - minZ) * 0.25)).toFixed(1);
+
+  recolorGeometryFaces();
+  resetClipToTop();
+  fitCameraView('iso');
+  updateHeightBandVisual();
 }
 
-function resetCameraView(spanX, spanY, spanZ) {
-  const sx = spanX || state.meshMeta?.extents_mm?.[0] || 80;
-  const sy = spanY || state.meshMeta?.extents_mm?.[1] || 80;
-  const sz = spanZ || state.meshMeta?.extents_mm?.[2] || 80;
-  const radius = Math.max(10, 0.5 * Math.hypot(sx, sy, sz));
-  const dist = radius * 2.35;
-  controls.target.set(0, sz * 0.48, 0);
-  camera.position.set(dist * 0.78, sz * 0.62 + dist * 0.45, -dist * 0.78);
-  camera.near = Math.max(0.05, radius * 0.005);
-  camera.far = Math.max(2000, radius * 40);
-  camera.updateProjectionMatrix();
-  controls.update();
+const _tmpColor = new THREE.Color();
+
+function categoricalRegionColor(rid) {
+  if (rid < 0) return [0.35, 0.37, 0.42];
+  const hue = (rid * 0.61803398875) % 1.0;
+  const sat = 0.68;
+  const lum = 0.56 - 0.08 * (rid % 2);
+  _tmpColor.setHSL(hue, sat, lum);
+  return [_tmpColor.r, _tmpColor.g, _tmpColor.b];
 }
 
-function recolorMeshFromSlots() {
-  if (!solidMesh || !state.faceSlots) return;
-  const colorAttr = solidMesh.geometry.getAttribute('color');
+function encodeReferenceImage(file) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const url = URL.createObjectURL(file);
+    img.onload = () => {
+      try {
+        const size = 384;
+        const cvs = document.createElement('canvas');
+        cvs.width = size;
+        cvs.height = size;
+        const ctx = cvs.getContext('2d');
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, size, size);
+        const scale = Math.min(size / img.width, size / img.height);
+        const dw = img.width * scale;
+        const dh = img.height * scale;
+        ctx.drawImage(img, (size - dw) * 0.5, (size - dh) * 0.5, dw, dh);
+        resolve(cvs.toDataURL('image/jpeg', 0.85));
+      } catch (err) {
+        reject(err);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Could not decode reference image'));
+    };
+    img.src = url;
+  });
+}
+
+function recolorGeometryFaces() {
+  if (!mainMesh || !state.faceSlots) return;
+  const colorAttr = mainMesh.geometry.getAttribute('color');
   const arr = colorAttr.array;
-  const palette = state.rack.map((s) => hexToRgbLinear(s.color_hex));
-  const unpainted = hexToRgbLinear('#8D99AE');
+  const palette = state.rack.map((s) => hexToRgbFloat(s.color_hex));
+  const fallback = [0.76, 0.78, 0.82];
+  const regions = state.faceRegions;
+  const mode = state.shadingMode;
 
-  const slots = state.faceSlots;
-  for (let f = 0; f < state.nFaces; f++) {
-    const slot = slots[f];
-    const rgb = slot >= 0 && slot < palette.length ? palette[slot] : unpainted;
+  const hlTarget =
+    state.selectedRegionId >= 0
+      ? state.selectedRegionId
+      : state.tool === 'select'
+        ? state.hoverRegionId
+        : -1;
+  const hasHighlight = hlTarget >= 0 && regions;
+
+  const regionColCache = new Map();
+  const profile = state.lastSwapSummary?.after_stats?.layer_swap_profile || [];
+  const profLen = profile.length;
+  const zMin = state.boundsMin[2];
+  const zSpan = Math.max(1e-4, state.boundsMax[2] - zMin);
+
+  for (let f = 0; f < state.nFaces; f += 1) {
+    let r;
+    let g;
+    let b;
+
+    if (mode === 'regions' && regions) {
+      const rid = regions[f];
+      let c = regionColCache.get(rid);
+      if (!c) {
+        c = categoricalRegionColor(rid);
+        regionColCache.set(rid, c);
+      }
+      [r, g, b] = c;
+    } else if (mode === 'heatmap' && profLen > 0 && state.triCentroids) {
+      const frac = Math.max(0, Math.min(0.9999, (state.triCentroids[f * 3 + 2] - zMin) / zSpan));
+      const spoolsAtLayer = profile[Math.floor(frac * profLen)] || 1;
+      if (spoolsAtLayer <= 1) {
+        r = 0.28; g = 0.32; b = 0.39;
+      } else if (spoolsAtLayer === 2) {
+        r = 0.88; g = 0.62; b = 0.22;
+      } else {
+        r = 0.88; g = 0.27; b = 0.24;
+      }
+    } else {
+      const rgb = palette[state.faceSlots[f]] || fallback;
+      [r, g, b] = rgb;
+    }
+
+    if (hasHighlight) {
+      const rid = regions[f];
+      if (rid === hlTarget) {
+        r = Math.min(1.0, r * 0.78 + 0.05);
+        g = Math.min(1.0, g * 0.78 + 0.24);
+        b = Math.min(1.0, b * 0.78 + 0.16);
+      } else {
+        r *= 0.34;
+        g *= 0.34;
+        b *= 0.34;
+      }
+    }
+
     const base = f * 9;
-    arr[base] = rgb[0]; arr[base + 1] = rgb[1]; arr[base + 2] = rgb[2];
-    arr[base + 3] = rgb[0]; arr[base + 4] = rgb[1]; arr[base + 5] = rgb[2];
-    arr[base + 6] = rgb[0]; arr[base + 7] = rgb[1]; arr[base + 8] = rgb[2];
+    arr[base] = r;
+    arr[base + 1] = g;
+    arr[base + 2] = b;
+    arr[base + 3] = r;
+    arr[base + 4] = g;
+    arr[base + 5] = b;
+    arr[base + 6] = r;
+    arr[base + 7] = g;
+    arr[base + 8] = b;
   }
   colorAttr.needsUpdate = true;
 }
 
-async function fetchGeometryAndLoad(sessionId) {
-  const res = await fetch(`/api/session/${sessionId}/geometry`);
-  if (!res.ok) throw new Error(`Failed to fetch geometry (${res.status})`);
-  const buf = await res.arrayBuffer();
-  const header = new Int32Array(buf, 0, 4);
-  const nVerts = header[0];
-  const nFaces = header[1];
+function fitCameraView(preset = 'iso') {
+  if (!mainMesh) return;
+  const cx = 0.5 * (state.boundsMin[0] + state.boundsMax[0]);
+  const cy = 0.5 * (state.boundsMin[1] + state.boundsMax[1]);
+  const cz = 0.5 * (state.boundsMin[2] + state.boundsMax[2]);
+  const r = state.meshRadius;
+  const dist = Math.max(45, r * 2.55);
 
-  let offset = 16;
-  const verts = new Float32Array(buf, offset, nVerts * 3);
-  offset += nVerts * 3 * 4;
-  const faces = new Uint32Array(buf, offset, nFaces * 3);
-  offset += nFaces * 3 * 4;
-  const faceSlots = new Int32Array(buf, offset, nFaces).slice();
-  offset += nFaces * 4;
-  const faceRegions = new Int32Array(buf, offset, nFaces).slice();
-
-  buildNonIndexedMesh(verts, faces, faceSlots, faceRegions);
+  controls.target.set(cx, cy, cz);
+  if (preset === 'top') {
+    camera.position.set(cx, cy - 0.5, cz + dist * 1.15);
+  } else if (preset === 'front') {
+    camera.position.set(cx, cy - dist * 1.1, cz + r * 0.2);
+  } else if (preset === 'side') {
+    camera.position.set(cx + dist * 1.1, cy, cz + r * 0.2);
+  } else {
+    camera.position.set(cx + dist * 0.72, cy - dist * 0.85, cz + dist * 0.56);
+  }
+  controls.update();
 }
 
-async function fetchFaceSlots(sessionId) {
-  const res = await fetch(`/api/session/${sessionId}/face_slots`);
-  if (!res.ok) throw new Error(`Failed to fetch face slots (${res.status})`);
-  const buf = await res.arrayBuffer();
-  const header = new Int32Array(buf, 0, 2);
-  const nFaces = header[0];
-  state.faceSlots = new Int32Array(buf, 8, nFaces).slice();
-  state.faceRegions = new Int32Array(buf, 8 + nFaces * 4, nFaces).slice();
-  recolorMeshFromSlots();
+// ------------------------------------------------------------------
+// Z-Layer Clipping Scrubber & Live Swap Histogram
+// ------------------------------------------------------------------
+
+function resetClipToTop() {
+  const lh = parseFloat(el.sliderLayerHeight.value || '0.20');
+  const zSpan = Math.max(lh, state.boundsMax[2] - state.boundsMin[2]);
+  const totalLayers = Math.max(1, Math.ceil(zSpan / lh));
+  el.clipRange.min = '1';
+  el.clipRange.max = String(totalLayers);
+  el.clipRange.value = String(totalLayers);
+  syncRangeProgress(el.clipRange);
+  applyLayerClip(totalLayers, totalLayers, lh);
 }
 
-function updatePurgeHud(summary) {
-  if (!summary) return;
-  const before = summary.before_swaps ?? 0;
-  const after = summary.after_swaps ?? 0;
-  const pct = Math.round(summary.pct_saved ?? 0);
-  const sign = pct > 0 ? '-' : '';
-  el.purgeHeadline.innerHTML =
-    `Swaps: ${before} -> ${after} <span class="purge-savings">(${sign}${Math.abs(pct)}% purge waste)</span>`;
-
-  const afterStats = summary.after_stats || {};
-  const used = afterStats.unique_spools_used || [];
-  el.hudSpools.textContent = String(used.length);
-  el.hudLayers.textContent = `${afterStats.swap_affected_layers ?? 0} / ${afterStats.total_layers ?? 0}`;
-  el.hudGrams.textContent = `${(summary.purge_grams_saved ?? 0).toFixed(1)} g`;
-  el.hudTime.textContent = `${((summary.extra_time_saved_s ?? 0) / 60).toFixed(1)} min`;
+function applyLayerClip(layerIdx, totalLayers, lh) {
+  const zFloor = state.boundsMin[2];
+  const zTop = state.boundsMax[2];
+  const worldClipZ = layerIdx >= totalLayers ? zTop + 25.0 : zFloor + layerIdx * lh;
+  state.clipZMm = worldClipZ;
+  if (clipPlane) {
+    clipPlane.constant = worldClipZ;
+  }
+  const mmDisplay = Math.min(zTop - zFloor, layerIdx * lh).toFixed(1);
+  el.clipLayerVal.textContent = `L${layerIdx}`;
+  el.clipMmVal.textContent = `${mmDisplay}mm`;
+  if (state.lastSwapSummary) {
+    renderSwapHistogram(state.lastSwapSummary);
+  }
 }
 
-function applySessionState(data) {
-  state.sessionId = data.session_id;
-  state.meshMeta = data.mesh_stats;
-  state.hasPainted = Boolean(data.has_painted);
+function renderSwapHistogram(summary) {
+  const canvas = el.swapHistogram;
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
 
-  if (data.rack?.slots?.length) {
-    state.rack = data.rack.slots;
-    renderRack();
+  const afterStats = summary?.after_stats || {};
+  const profile = afterStats.layer_swap_profile || [];
+  if (!profile.length) {
+    ctx.fillStyle = '#25272d';
+    ctx.fillRect(0, h - 2, w, 2);
+    return;
   }
 
-  const st = data.mesh_stats;
-  if (st) {
-    el.meshBadge.textContent = data.mesh_name || 'Loaded';
-    el.meshBadge.className = 'pill pill-ok';
-    el.meshMeta.hidden = false;
-    el.metaFaces.textContent = Number(st.cleaned_faces).toLocaleString();
-    const ex = st.extents_mm || [0, 0, 0];
-    el.metaDims.textContent = `${ex[0].toFixed(0)} x ${ex[1].toFixed(0)} x ${ex[2].toFixed(0)}`;
-    el.metaWatertight.textContent = st.is_watertight ? 'Yes' : 'Open';
+  const maxSpools = Math.max(2, ...profile);
+  const n = profile.length;
+  const barW = w / n;
+
+  for (let i = 0; i < n; i += 1) {
+    const count = profile[i];
+    const barH = Math.max(3, (count / maxSpools) * (h - 8));
+    const x = i * barW;
+    const y = h - barH;
+    if (count <= 1) {
+      ctx.fillStyle = '#383d48';
+    } else if (count === 2) {
+      ctx.fillStyle = '#d99326';
+    } else {
+      ctx.fillStyle = '#dc5b46';
+    }
+    ctx.fillRect(x, y, Math.max(1, barW - 0.6), barH);
   }
 
-  el.btnAutoPaint.disabled = !state.sessionId;
-  el.btnExport3mf.disabled = !state.sessionId;
-  el.btnSaveProject.disabled = !state.sessionId;
-  el.sliderPurge.disabled = !state.hasPainted;
+  // Draw current Z-clip marker line if below top
+  const maxLayer = parseInt(el.clipRange.max || '1', 10);
+  const curLayer = parseInt(el.clipRange.value || '1', 10);
+  if (maxLayer > 0 && curLayer < maxLayer) {
+    const frac = curLayer / maxLayer;
+    const mx = Math.round(frac * w) + 0.5;
+    ctx.strokeStyle = '#00c44b';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(mx, 0);
+    ctx.lineTo(mx, h);
+    ctx.stroke();
+  }
+}
+
+// ------------------------------------------------------------------
+// Undo / Redo Stack
+// ------------------------------------------------------------------
+
+function updateUndoRedoButtons() {
+  el.btnUndo.disabled = state.undoStack.length === 0;
+  el.btnRedo.disabled = state.redoStack.length === 0;
+}
+
+function pushUndoSnapshot() {
+  if (!state.faceSlots) return;
+  state.undoStack.push(new Int32Array(state.faceSlots));
+  if (state.undoStack.length > MAX_UNDO) {
+    state.undoStack.shift();
+  }
+  state.redoStack = [];
+  updateUndoRedoButtons();
+}
+
+async function restoreSlotSnapshot(snapshot) {
+  if (!state.sessionId || !snapshot) return;
+  state.faceSlots = new Int32Array(snapshot);
+  recolorGeometryFaces();
+  const res = await fetch(`/api/session/${state.sessionId}/slots`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: state.faceSlots.buffer,
+  });
+  if (!res.ok) {
+    showToast('Failed to sync Undo/Redo state', true);
+    return;
+  }
+  const data = await res.json();
+  updateSwapStatsUI(data.swap_summary);
+}
+
+async function performUndo() {
+  if (state.undoStack.length === 0 || !state.faceSlots) return;
+  state.redoStack.push(new Int32Array(state.faceSlots));
+  const prev = state.undoStack.pop();
+  updateUndoRedoButtons();
+  await restoreSlotSnapshot(prev);
+  setStatusHint('Undid last paint operation');
+}
+
+async function performRedo() {
+  if (state.redoStack.length === 0 || !state.faceSlots) return;
+  state.undoStack.push(new Int32Array(state.faceSlots));
+  const next = state.redoStack.pop();
+  updateUndoRedoButtons();
+  await restoreSlotSnapshot(next);
+  setStatusHint('Redid paint operation');
+}
+
+// ------------------------------------------------------------------
+// Backend API Calls & State Hydration
+// ------------------------------------------------------------------
+
+async function fetchJson(url, opts) {
+  const res = await fetch(url, opts);
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const err = await res.json();
+      detail = err.detail || detail;
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail);
+  }
+  return res.json();
+}
+
+async function loadEnvironmentAndCatalog() {
+  const [health, presetsData, samplesData] = await Promise.all([
+    fetchJson('/api/health'),
+    fetchJson('/api/presets?slots=4'),
+    fetchJson('/api/samples'),
+  ]);
+
+  if (health.cuda_available) {
+    el.gpuDot.className = 'dot ok';
+    el.gpuStatusText.textContent = `${health.gpu_name} · ${health.vram_free_gb}/${health.vram_total_gb} GB`;
+  } else {
+    el.gpuDot.className = 'dot err';
+    el.gpuStatusText.textContent = 'CPU fallback (no CUDA)';
+  }
+
+  if (health.slicers && health.slicers.length > 0) {
+    el.slicerStatusText.textContent = `Slicer: ${health.slicers[0].name}`;
+  } else {
+    el.slicerStatusText.textContent = 'Slicer: none found';
+  }
+
+  state.presets = presetsData.presets || [];
+  state.presetsBySeries = presetsData.by_series || {};
+  state.rack = presetsData.default_rack.slots;
+  renderSpoolRack();
+
+  state.samples = samplesData.samples || [];
+  el.sampleSelect.innerHTML = '';
+  for (const s of state.samples) {
+    const opt = document.createElement('option');
+    opt.value = s.name;
+    opt.textContent = `${s.label} (${s.license || 'CC0'})`;
+    el.sampleSelect.appendChild(opt);
+  }
+
+  // Automatically load 3DBenchy on startup for immediate usable state
+  if (state.samples.length > 0) {
+    const first = state.samples[0];
+    el.sampleSelect.value = first.name;
+    await loadSampleMesh(first.name, false);
+  }
+}
+
+async function hydrateSession(sessionState) {
+  state.sessionId = sessionState.session_id;
+  state.hasPainted = Boolean(sessionState.has_painted);
+  state.meshMeta = sessionState.mesh_stats;
+  state.hoverRegionId = -1;
+  state.selectedRegionId = -1;
+  state.undoStack = [];
+  state.redoStack = [];
+  updateUndoRedoButtons();
+
+  if (sessionState.rack && Array.isArray(sessionState.rack.slots)) {
+    state.rack = sessionState.rack.slots;
+    if (state.brushSlot >= state.rack.length) {
+      state.brushSlot = 0;
+    }
+    renderSpoolRack();
+  }
+
+  const st = sessionState.mesh_stats;
+  el.meshBadge.textContent = sessionState.mesh_name;
+  el.metaFaces.textContent = `${st.cleaned_faces.toLocaleString()} tris`;
+  el.metaDims.textContent = `${st.extents_mm[0].toFixed(1)} x ${st.extents_mm[1].toFixed(1)} x ${st.extents_mm[2].toFixed(1)} mm`;
+  el.metaWt.textContent = st.is_watertight ? 'Manifold' : 'Open edges';
+  el.metaWt.className = `spec-tag${st.is_watertight ? ' good' : ''}`;
+
+  el.btnAutoPaint.disabled = false;
+  el.btnExport3mf.disabled = false;
+  el.btnSaveProject.disabled = false;
   el.btnResetRaw.disabled = !state.hasPainted;
 
-  if (data.swap_summary) {
-    updatePurgeHud(data.swap_summary);
-  }
-}
-
-async function loadMeshFile(file) {
-  showError('');
-  const form = new FormData();
-  form.append('file', file);
-  form.append('rack_json', JSON.stringify({ name: 'Studio Rack', slots: state.rack }));
-
-  try {
-    const isProject = file.name.toLowerCase().endsWith('.amspaint') || file.name.toLowerCase().endsWith('.json');
-    const url = isProject ? '/api/project/load' : '/api/mesh/upload';
-    const res = await fetch(url, { method: 'POST', body: form });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: res.statusText }));
-      throw new Error(err.detail || 'Upload failed');
+  if (sessionState.optimize_params) {
+    const op = sessionState.optimize_params;
+    el.sliderPurge.value = String(Math.round((op.slider ?? 0.5) * 100));
+    el.sliderPurgeVal.textContent = `${el.sliderPurge.value}%`;
+    el.sliderLayerHeight.value = Number(op.layer_height_mm ?? 0.2).toFixed(2);
+    el.layerHeightVal.textContent = `${el.sliderLayerHeight.value}mm`;
+    el.sliderMinFaces.value = String(op.min_faces ?? 12);
+    el.minFacesVal.textContent = el.sliderMinFaces.value;
+    if (el.sliderFlushGrams) {
+      el.sliderFlushGrams.value = Number(op.flush_grams_per_swap ?? 0.45).toFixed(2);
+      el.flushGramsVal.textContent = `${el.sliderFlushGrams.value} g`;
     }
-    const data = await res.json();
-    applySessionState(data);
-    await fetchGeometryAndLoad(data.session_id);
-    el.inspectorCard.hidden = true;
-  } catch (err) {
-    showError(err.message);
+    syncAllRanges();
   }
+
+  updateSwapStatsUI(sessionState.swap_summary);
+
+  const buf = await (await fetch(`/api/session/${state.sessionId}/geometry`)).arrayBuffer();
+  buildGeometryFromBinary(buf);
+  setStatusHint(`Loaded ${sessionState.mesh_name} (${st.cleaned_faces.toLocaleString()} triangles)`);
 }
 
-async function loadSample(sampleName) {
-  showError('');
+async function loadSampleMesh(sampleName, sendCurrentRack = false) {
+  if (!sampleName) return;
   try {
-    const res = await fetch(`/api/mesh/sample/${encodeURIComponent(sampleName)}`, {
+    setStatusHint(`Loading ${sampleName}...`);
+    const body = sendCurrentRack ? JSON.stringify({ name: 'Custom Rack', slots: state.rack }) : null;
+    const data = await fetchJson(`/api/mesh/sample/${encodeURIComponent(sampleName)}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: 'Studio Rack', slots: state.rack }),
+      headers: body ? { 'Content-Type': 'application/json' } : undefined,
+      body,
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: res.statusText }));
-      throw new Error(err.detail || 'Sample load failed');
-    }
-    const data = await res.json();
-    applySessionState(data);
-    await fetchGeometryAndLoad(data.session_id);
-    el.inspectorCard.hidden = true;
+    await hydrateSession(data);
   } catch (err) {
-    showError(err.message);
+    showToast(`Sample load failed: ${err.message}`, true);
   }
 }
 
-// Auto-paint pipeline + SSE
-function setStageChip(stageKey, status) {
-  const order = ['render', 'sam', 'siglip', 'optimize'];
-  const idx = order.indexOf(stageKey);
-  document.querySelectorAll('.stage-chip').forEach((chip) => {
-    const cIdx = order.indexOf(chip.dataset.stage);
-    chip.classList.remove('active', 'done');
-    if (status === 'done') {
-      chip.classList.add('done');
-    } else if (cIdx < idx) {
-      chip.classList.add('done');
-    } else if (cIdx === idx) {
-      chip.classList.add('active');
-    }
+async function uploadMeshFile(file) {
+  try {
+    setStatusHint(`Loading ${file.name}...`);
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('rack_json', JSON.stringify({ name: 'Studio Rack', slots: state.rack }));
+    const data = await fetchJson('/api/mesh/upload', { method: 'POST', body: fd });
+    await hydrateSession(data);
+  } catch (err) {
+    showToast(`Upload failed: ${err.message}`, true);
+  }
+}
+
+async function loadProjectFile(file) {
+  try {
+    setStatusHint(`Restoring ${file.name}...`);
+    const fd = new FormData();
+    fd.append('file', file);
+    const data = await fetchJson('/api/project/load', { method: 'POST', body: fd });
+    await hydrateSession(data);
+    showToast(`Restored project ${file.name}`);
+  } catch (err) {
+    showToast(`Project load failed: ${err.message}`, true);
+  }
+}
+
+// ------------------------------------------------------------------
+// Filament Rack Management
+// ------------------------------------------------------------------
+
+function syncActiveSpoolChip() {
+  if (!el.quickPalette) return;
+  el.quickPalette.innerHTML = '';
+  const maxShown = Math.min(state.rack.length, 8);
+  for (let i = 0; i < maxShown; i += 1) {
+    const sp = state.rack[i];
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `qbay-btn${i === state.brushSlot ? ' active' : ''}`;
+    btn.title = `${amsBayLabel(i)} · ${sp.name || 'Spool'} (Key ${i + 1})`;
+    btn.innerHTML = `<span class="chip-swatch" style="background:${sp.color_hex}"></span><span>${amsBayLabel(i)}</span>`;
+    btn.addEventListener('click', () => setActiveSpool(i));
+    el.quickPalette.appendChild(btn);
+  }
+  const s = state.rack[state.brushSlot] || state.rack[0];
+  if (cursorRing && s) {
+    cursorRing.material.color.set(s.color_hex);
+  }
+}
+
+async function pushRackToSession() {
+  if (!state.sessionId) return;
+  await fetchJson(`/api/session/${state.sessionId}/rack`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: 'Studio AMS Rack', slots: state.rack }),
   });
 }
 
-async function runAutoPaint() {
+function makePresetOptionsHtml(selectedId, fallbackHex) {
+  const groups = [];
+  for (const [series, items] of Object.entries(state.presetsBySeries)) {
+    const opts = items
+      .map((p) => {
+        const sel = p.id === selectedId || (!selectedId && p.color_hex === fallbackHex) ? ' selected' : '';
+        return `<option value="${p.id}"${sel}>${p.name} (${p.color_hex})</option>`;
+      })
+      .join('');
+    groups.push(`<optgroup label="${series}">${opts}</optgroup>`);
+  }
+  return groups.join('');
+}
+
+function renderSpoolRack() {
+  el.spoolList.innerHTML = '';
+  el.spoolCountTag.textContent = `${state.rack.length} ${state.rack.length === 1 ? 'bay' : 'bays'}`;
+
+  state.rack.forEach((slot, idx) => {
+    slot.slot_index = idx;
+    slot.extruder_id = idx + 1;
+    slot.ams_label = amsBayLabel(idx);
+
+    const row = document.createElement('div');
+    row.className = `spool-row${idx === state.brushSlot ? ' active-bay' : ''}`;
+    const hasRef = Boolean(slot.reference_image_b64);
+    row.innerHTML = `
+      <div class="spool-top">
+        <button class="bay-pill" type="button" title="Select ${slot.ams_label} (Key ${idx + 1})">${slot.ams_label}</button>
+        <input class="spool-color" type="color" value="${slot.color_hex}" title="Custom hex color">
+        <select class="spool-preset" aria-label="Filament preset for ${slot.ams_label}">
+          ${makePresetOptionsHtml(slot.preset_id, slot.color_hex)}
+        </select>
+      </div>
+      <div class="spool-bottom">
+        <input class="spool-prompt" type="text" value="${(slot.prompt || '').replace(/"/g, '&quot;')}" placeholder="Auto-paint target (e.g. hull, chimney)">
+        <input class="ref-file-input" type="file" accept="image/*" hidden>
+        ${
+          hasRef
+            ? `<div class="ref-thumb-wrap"><img class="ref-thumb" src="${slot.reference_image_b64}" alt="Ref"><button class="ref-clear" type="button" title="Remove reference image">&times;</button></div>`
+            : `<button class="ref-btn" type="button" title="Upload visual reference image for SigLIP matching">+Img</button>`
+        }
+      </div>
+    `;
+
+    const bayBtn = row.querySelector('.bay-pill');
+    const colorInput = row.querySelector('.spool-color');
+    const presetSelect = row.querySelector('.spool-preset');
+    const promptInput = row.querySelector('.spool-prompt');
+    const refInput = row.querySelector('.ref-file-input');
+    const refBtn = row.querySelector('.ref-btn');
+    const refClear = row.querySelector('.ref-clear');
+
+    if (refBtn) {
+      refBtn.addEventListener('click', () => refInput.click());
+    }
+    if (refClear) {
+      refClear.addEventListener('click', async () => {
+        slot.reference_image_b64 = null;
+        renderSpoolRack();
+        await pushRackToSession();
+      });
+    }
+    refInput.addEventListener('change', async () => {
+      const f = refInput.files?.[0];
+      if (!f) return;
+      try {
+        slot.reference_image_b64 = await encodeReferenceImage(f);
+        renderSpoolRack();
+        await pushRackToSession();
+        showToast(`Attached reference image to ${slot.ams_label}`);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    bayBtn.addEventListener('click', () => {
+      setActiveSpool(idx);
+    });
+
+    colorInput.addEventListener('input', () => {
+      slot.color_hex = colorInput.value.toUpperCase();
+      slot.preset_id = null;
+      recolorGeometryFaces();
+      syncActiveSpoolChip();
+    });
+    colorInput.addEventListener('change', () => pushRackToSession());
+
+    presetSelect.addEventListener('change', () => {
+      const p = state.presets.find((item) => item.id === presetSelect.value);
+      if (p) {
+        slot.preset_id = p.id;
+        slot.name = p.name;
+        slot.vendor = p.vendor;
+        slot.filament_type = p.filament_type;
+        slot.filament_settings_id = p.filament_settings_id;
+        slot.color_hex = p.color_hex;
+        slot.nozzle_temp_c = p.nozzle_temp_c;
+        slot.bed_temp_c = p.bed_temp_c;
+        slot.flush_multiplier = p.flush_multiplier;
+        colorInput.value = p.color_hex;
+        recolorGeometryFaces();
+        syncActiveSpoolChip();
+        pushRackToSession();
+      }
+    });
+
+    promptInput.addEventListener('input', () => {
+      slot.prompt = promptInput.value;
+    });
+    promptInput.addEventListener('change', () => pushRackToSession());
+
+    el.spoolList.appendChild(row);
+  });
+
+  syncActiveSpoolChip();
+}
+
+function setActiveSpool(idx) {
+  if (idx < 0 || idx >= state.rack.length) return;
+  state.brushSlot = idx;
+  document.querySelectorAll('.spool-row').forEach((node, i) => {
+    node.classList.toggle('active-bay', i === idx);
+  });
+  syncActiveSpoolChip();
+}
+
+async function applyRackSize(count) {
+  const data = await fetchJson(`/api/presets?slots=${count}`);
+  const fresh = data.default_rack.slots;
+  state.rack = fresh.map((s, i) => ({
+    ...s,
+    prompt: state.rack[i] ? state.rack[i].prompt : '',
+  }));
+  if (state.brushSlot >= state.rack.length) state.brushSlot = 0;
+  renderSpoolRack();
+  recolorGeometryFaces();
+  await pushRackToSession();
+}
+
+// ------------------------------------------------------------------
+// GPU Auto-Paint + Live SSE Progress
+// ------------------------------------------------------------------
+
+async function startAutoPaint() {
   if (!state.sessionId) return;
-  showError('');
   if (state.activeJobSource) {
     state.activeJobSource.close();
     state.activeJobSource = null;
   }
 
+  pushUndoSnapshot();
   el.btnAutoPaint.disabled = true;
-  el.progressPanel.hidden = false;
-  el.paintProgress.value = 2;
-  el.paintStageLabel.textContent = 'Starting GPU pipeline...';
-  el.paintPctLabel.textContent = '2%';
-  el.paintElapsed.textContent = 'Running';
-  el.paintElapsed.className = 'pill pill-warn';
+  el.paintProgressWrap.hidden = false;
+  el.paintProgressBar.style.width = '4%';
+  el.paintStatusMsg.textContent = 'Starting SAM 2.1 + SigLIP pipeline...';
 
   try {
-    const payload = {
-      rack: { name: 'Studio Rack', slots: state.rack },
-      num_views: 16,
-      layer_height_mm: parseFloat(el.selectLayerHeight.value),
-      min_faces: parseInt(el.inputMinFaces.value, 10) || 12,
-      min_area_mm2: 4.0,
-      slider: parseFloat(el.sliderPurge.value) / 100.0,
+    const reqBody = {
+      rack: { name: 'Studio AMS Rack', slots: state.rack },
+      num_views: state.numViews,
+      layer_height_mm: parseFloat(el.sliderLayerHeight.value),
+      min_faces: parseInt(el.sliderMinFaces.value, 10),
+      slider: parseInt(el.sliderPurge.value, 10) / 100.0,
+      flush_grams_per_swap: parseFloat(el.sliderFlushGrams?.value || '0.45'),
     };
-    const res = await fetch(`/api/session/${state.sessionId}/paint`, {
+    const job = await fetchJson(`/api/session/${state.sessionId}/paint`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(reqBody),
     });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: res.statusText }));
-      throw new Error(err.detail || 'Auto-paint launch failed');
-    }
-    const { job_id } = await res.json();
-    subscribeJobEvents(job_id);
-  } catch (err) {
-    el.btnAutoPaint.disabled = false;
-    el.paintElapsed.textContent = 'Error';
-    showError(err.message);
-  }
-}
 
-function subscribeJobEvents(jobId) {
-  const es = new EventSource(`/api/job/${jobId}/events`);
-  state.activeJobSource = es;
+    const es = new EventSource(`/api/job/${job.job_id}/events`);
+    state.activeJobSource = es;
 
-  es.onmessage = async (ev) => {
-    const msg = JSON.parse(ev.data);
-    const pct = Math.round((msg.progress || 0) * 100);
-    el.paintProgress.value = pct;
-    el.paintPctLabel.textContent = `${pct}%`;
-    el.paintStageLabel.textContent = msg.message || msg.stage || 'Working...';
-    if (msg.stage) setStageChip(msg.stage, msg.status);
+    es.onmessage = async (ev) => {
+      const payload = JSON.parse(ev.data);
+      const pct = Math.max(4, Math.min(100, Math.round((payload.progress || 0) * 100)));
+      el.paintProgressBar.style.width = `${pct}%`;
+      el.paintStatusMsg.textContent = payload.message || payload.stage || 'Running...';
 
-    if (msg.status === 'done') {
-      es.close();
-      state.activeJobSource = null;
-      await finishPaintJob(jobId, msg.elapsed_s);
-    } else if (msg.status === 'error') {
+      if (payload.status === 'done') {
+        es.close();
+        state.activeJobSource = null;
+        await refreshSlotsAndState();
+        el.btnAutoPaint.disabled = false;
+        el.btnResetRaw.disabled = false;
+        el.paintProgressWrap.hidden = true;
+        showToast(`Auto-Painted in ${Number(payload.elapsed_s || 0).toFixed(1)}s`);
+      } else if (payload.status === 'error') {
+        es.close();
+        state.activeJobSource = null;
+        el.btnAutoPaint.disabled = false;
+        showToast(`Auto-Paint error: ${payload.error || payload.message}`, true);
+      }
+    };
+
+    es.onerror = () => {
       es.close();
       state.activeJobSource = null;
       el.btnAutoPaint.disabled = false;
-      el.paintElapsed.textContent = 'Failed';
-      showError(msg.error || msg.message || 'Auto-paint failed');
-    }
-  };
-
-  es.onerror = () => {
-    es.close();
-    state.activeJobSource = null;
-    pollJobFallback(jobId);
-  };
-}
-
-async function pollJobFallback(jobId) {
-  while (true) {
-    await new Promise((r) => setTimeout(r, 400));
-    const res = await fetch(`/api/job/${jobId}`);
-    if (!res.ok) break;
-    const data = await res.json();
-    const pct = Math.round((data.progress || 0) * 100);
-    el.paintProgress.value = pct;
-    el.paintPctLabel.textContent = `${pct}%`;
-    el.paintStageLabel.textContent = data.message || data.stage || 'Working...';
-    if (data.stage) setStageChip(data.stage, data.status);
-    if (data.status === 'done') {
-      await finishPaintJob(jobId, data.elapsed_s);
-      break;
-    }
-    if (data.status === 'error') {
-      el.btnAutoPaint.disabled = false;
-      el.paintElapsed.textContent = 'Failed';
-      showError(data.error || 'Auto-paint failed');
-      break;
-    }
-  }
-}
-
-async function finishPaintJob(jobId, elapsedS) {
-  try {
-    const stRes = await fetch(`/api/session/${state.sessionId}/state`);
-    const stData = await stRes.json();
-    applySessionState(stData);
-    await fetchFaceSlots(state.sessionId);
-    setStageChip('optimize', 'done');
-    el.paintProgress.value = 100;
-    el.paintPctLabel.textContent = '100%';
-    el.paintStageLabel.textContent = 'Complete';
-    el.paintElapsed.textContent = elapsedS ? `${Number(elapsedS).toFixed(1)}s` : 'Done';
-    el.paintElapsed.className = 'pill pill-ok';
+    };
   } catch (err) {
-    showError(err.message);
-  } finally {
     el.btnAutoPaint.disabled = false;
+    showToast(`Auto-Paint launch failed: ${err.message}`, true);
   }
 }
 
-// Instant CPU island cleanup optimization
-function scheduleOptimize() {
-  if (!state.sessionId || !state.hasPainted) return;
-  if (state.optimizeTimer) clearTimeout(state.optimizeTimer);
-  state.optimizeTimer = setTimeout(runOptimizeNow, 75);
+async function refreshSlotsAndState() {
+  if (!state.sessionId) return;
+  const [fsBuf, st] = await Promise.all([
+    (await fetch(`/api/session/${state.sessionId}/face_slots`)).arrayBuffer(),
+    fetchJson(`/api/session/${state.sessionId}/state`),
+  ]);
+  const n = new Int32Array(fsBuf, 0, 2)[0];
+  state.faceSlots = new Int32Array(fsBuf, 8, n).slice();
+  state.faceRegions = new Int32Array(fsBuf, 8 + n * 4, n).slice();
+  state.hasPainted = Boolean(st.has_painted);
+  recolorGeometryFaces();
+  updateSwapStatsUI(st.swap_summary);
 }
 
-async function runOptimizeNow(resetRaw = false) {
+// ------------------------------------------------------------------
+// Swap Optimizer & Statistics UI
+// ------------------------------------------------------------------
+
+function scheduleOptimize(resetOverrides = false) {
+  if (!state.sessionId) return;
+  clearTimeout(state.optimizeTimer);
+  state.optimizeTimer = setTimeout(() => runOptimize(resetOverrides), 120);
+}
+
+async function runOptimize(resetOverrides = false) {
   if (!state.sessionId) return;
   try {
-    const payload = {
-      slider: resetRaw ? 0.0 : parseFloat(el.sliderPurge.value) / 100.0,
-      min_faces: resetRaw ? 0 : parseInt(el.inputMinFaces.value, 10) || 12,
-      min_area_mm2: resetRaw ? 0.0 : 4.0,
-      layer_height_mm: parseFloat(el.selectLayerHeight.value),
-      reset_overrides: resetRaw,
-    };
-    if (resetRaw) {
-      el.sliderPurge.value = '0';
-      el.outPurge.textContent = '0%';
-    }
-    const res = await fetch(`/api/session/${state.sessionId}/optimize`, {
+    const data = await fetchJson(`/api/session/${state.sessionId}/optimize`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        slider: parseInt(el.sliderPurge.value, 10) / 100.0,
+        min_faces: parseInt(el.sliderMinFaces.value, 10),
+        min_area_mm2: 4.0,
+        layer_height_mm: parseFloat(el.sliderLayerHeight.value),
+        flush_grams_per_swap: parseFloat(el.sliderFlushGrams?.value || '0.45'),
+        reset_overrides: resetOverrides,
+      }),
     });
-    if (!res.ok) return;
-    const data = await res.json();
-    updatePurgeHud(data.swap_summary);
-    await fetchFaceSlots(state.sessionId);
+    const fsBuf = await (await fetch(`/api/session/${state.sessionId}/face_slots`)).arrayBuffer();
+    const n = new Int32Array(fsBuf, 0, 2)[0];
+    state.faceSlots = new Int32Array(fsBuf, 8, n).slice();
+    recolorGeometryFaces();
+    updateSwapStatsUI(data.swap_summary);
+    if (resetOverrides) {
+      showToast('Reset to raw AI assignment');
+    }
   } catch (err) {
-    console.warn('Optimize error:', err);
+    showToast(`Optimization failed: ${err.message}`, true);
   }
 }
 
-// Region click inspection + brush painting
-function raycastMesh(clientX, clientY) {
-  if (!solidMesh) return null;
-  const rect = renderer.domElement.getBoundingClientRect();
-  pointerNDC.x = ((clientX - rect.left) / rect.width) * 2 - 1;
-  pointerNDC.y = -((clientY - rect.top) / rect.height) * 2 + 1;
-  raycaster.setFromCamera(pointerNDC, camera);
-  const hits = raycaster.intersectObject(solidMesh, false);
-  return hits.length > 0 ? hits[0] : null;
-}
+function updateSwapStatsUI(summary) {
+  if (!summary) return;
+  state.lastSwapSummary = summary;
+  const after = summary.after_stats || {};
+  const beforeSwaps = summary.before_swaps ?? 0;
+  const afterSwaps = summary.after_swaps ?? 0;
+  const pctSaved = Number(summary.pct_saved || 0).toFixed(0);
+  const flushGrams = Number(after.estimated_purge_grams ?? 0).toFixed(1);
+  const timeSavedS = summary.extra_time_saved_s ?? 0;
+  const affLayers = after.swap_affected_layers ?? 0;
+  const totalLayers = after.total_layers ?? 0;
 
-async function inspectHitFace(faceIndex) {
-  if (!state.sessionId || faceIndex == null || faceIndex < 0) return;
-  try {
-    const res = await fetch(`/api/session/${state.sessionId}/inspect_face/${faceIndex}`);
-    if (!res.ok) return;
-    const info = await res.json();
-    renderInspector(info);
-  } catch (err) {
-    console.warn('Inspect failed:', err);
+  el.kpiSwaps.textContent = `${afterSwaps}`;
+  el.kpiPurge.textContent = `${flushGrams} g`;
+  el.kpiTime.textContent = timeSavedS > 0 ? formatDuration(timeSavedS) : '0s';
+  el.optSummaryTag.textContent = summary.swaps_saved > 0 ? `-${pctSaved}%` : `${afterSwaps} swaps`;
+
+  el.statusSwapLine.textContent = `Swaps: ${beforeSwaps} -> ${afterSwaps} (-${pctSaved}%) | Flush: ${flushGrams} g | Layers: ${affLayers}/${totalLayers}`;
+  renderSwapHistogram(summary);
+  renderSpoolUsage(summary);
+  if (state.shadingMode === 'heatmap') {
+    recolorGeometryFaces();
   }
 }
 
-function renderInspector(info) {
-  el.inspectorCard.hidden = false;
-  el.inspectorTitle.textContent = info.region_id >= 0
-    ? `Region #${info.region_id} (Face ${info.face_index})`
-    : `Face #${info.face_index}`;
-  el.inspectorMeta.innerHTML =
-    `<span>${Number(info.face_count).toLocaleString()} tris</span>` +
-    `<span>${Number(info.area_mm2).toFixed(1)} mm&sup2;</span>`;
+function renderSpoolUsage(summary) {
+  if (!el.spoolUsageList) return;
+  const rows = summary?.spool_usage || [];
+  el.spoolUsageList.innerHTML = '';
+  const activeCount = rows.filter((r) => r.face_count > 0).length;
 
-  el.inspectorScores.innerHTML = '';
-  const scoreMap = info.scores || {};
-  state.rack.forEach((slot, idx) => {
-    const rawScore = Number(scoreMap[String(idx)] ?? 0);
-    const pct = Math.max(0, Math.min(100, Math.round(rawScore * 100)));
-    const row = document.createElement('button');
-    row.type = 'button';
-    row.className = 'score-row' + (info.assigned_slot === idx ? ' assigned' : '');
+  rows.forEach((item) => {
+    const row = document.createElement('div');
+    row.className = 'usage-row';
 
     const dot = document.createElement('span');
-    dot.className = 'score-dot';
-    dot.style.background = slot.color_hex;
+    dot.className = 'mini-dot';
+    dot.style.background = item.color_hex;
 
-    const barWrap = document.createElement('div');
-    barWrap.className = 'score-bar-wrap';
-    const label = document.createElement('span');
-    label.textContent = `${amsLabel(idx)} ${slot.name}` + (slot.prompt ? ` (${slot.prompt})` : '');
+    const lbl = document.createElement('span');
+    lbl.className = 'mono';
+    lbl.textContent = item.ams_label;
+
     const track = document.createElement('div');
-    track.className = 'score-bar-track';
+    track.className = 'usage-bar-track';
     const fill = document.createElement('div');
-    fill.className = 'score-bar-fill';
-    fill.style.width = `${pct}%`;
+    fill.className = 'usage-bar-fill';
+    fill.style.width = `${Math.max(item.face_count > 0 ? 3 : 0, item.face_pct)}%`;
+    fill.style.background = item.color_hex;
     track.appendChild(fill);
-    barWrap.append(label, track);
 
-    const scoreTxt = document.createElement('span');
-    scoreTxt.style.fontFamily = 'var(--font-mono)';
-    scoreTxt.style.textAlign = 'right';
-    scoreTxt.textContent = info.scores ? `${pct}%` : 'Assign';
+    const pct = document.createElement('span');
+    pct.className = 'mono';
+    pct.textContent = `${item.face_pct.toFixed(0)}%`;
 
-    row.append(dot, barWrap, scoreTxt);
-    row.addEventListener('click', () => reassignRegion(info.region_id, info.face_index, idx));
-    el.inspectorScores.appendChild(row);
+    row.append(dot, lbl, track, pct);
+
+    if (item.face_count > 0 && activeCount > 1) {
+      const sel = document.createElement('select');
+      sel.className = 'usage-merge';
+      sel.title = `Merge all ${item.ams_label} triangles into another bay`;
+      const def = document.createElement('option');
+      def.value = '';
+      def.textContent = 'Merge...';
+      sel.appendChild(def);
+      rows.forEach((target) => {
+        if (target.slot_index !== item.slot_index) {
+          const opt = document.createElement('option');
+          opt.value = String(target.slot_index);
+          opt.textContent = `-> ${target.ams_label}`;
+          sel.appendChild(opt);
+        }
+      });
+      sel.addEventListener('change', async () => {
+        const toSlot = parseInt(sel.value, 10);
+        if (Number.isNaN(toSlot)) return;
+        await mergeSpoolInto(item.slot_index, toSlot);
+      });
+      row.appendChild(sel);
+    } else {
+      const sp = document.createElement('span');
+      sp.className = 'mono';
+      sp.style.color = 'var(--text-muted)';
+      sp.textContent = item.face_count > 0 ? '100%' : '0';
+      row.appendChild(sp);
+    }
+
+    el.spoolUsageList.appendChild(row);
   });
 }
 
-async function reassignRegion(regionId, faceIndex, slotIndex) {
+async function mergeSpoolInto(fromSlot, toSlot) {
   if (!state.sessionId) return;
-  const payload = regionId >= 0
-    ? { region_id: regionId, slot: slotIndex }
-    : { face_indices: [faceIndex], slot: slotIndex };
-
-  const res = await fetch(`/api/session/${state.sessionId}/override`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) return;
-  const data = await res.json();
-  state.hasPainted = true;
-  el.sliderPurge.disabled = false;
-  el.btnResetRaw.disabled = false;
-  updatePurgeHud(data.swap_summary);
-  await fetchFaceSlots(state.sessionId);
-  await inspectHitFace(faceIndex);
-}
-
-function paintBrushAtHit(hit) {
-  if (!hit || !state.triCentroids || !state.faceSlots) return;
-  const localPt = modelGroup.worldToLocal(hit.point.clone());
-  const pctRadius = parseFloat(el.sliderBrushRadius.value) || 5;
-  const radius = (pctRadius / 100) * state.meshRadius * 0.45;
-  const r2 = radius * radius;
-
-  const centroids = state.triCentroids;
-  const slots = state.faceSlots;
-  const colorAttr = solidMesh.geometry.getAttribute('color');
-  const arr = colorAttr.array;
-  const rgb = hexToRgbLinear(state.rack[state.brushSlot]?.color_hex || '#FFFFFF');
-
-  const lx = localPt.x, ly = localPt.y, lz = localPt.z;
-  let changed = false;
-
-  for (let f = 0; f < state.nFaces; f++) {
-    const c = f * 3;
-    const dx = centroids[c] - lx;
-    const dy = centroids[c + 1] - ly;
-    const dz = centroids[c + 2] - lz;
-    if (dx * dx + dy * dy + dz * dz <= r2) {
-      if (slots[f] !== state.brushSlot) {
-        slots[f] = state.brushSlot;
-        const base = f * 9;
-        arr[base] = rgb[0]; arr[base + 1] = rgb[1]; arr[base + 2] = rgb[2];
-        arr[base + 3] = rgb[0]; arr[base + 4] = rgb[1]; arr[base + 5] = rgb[2];
-        arr[base + 6] = rgb[0]; arr[base + 7] = rgb[1]; arr[base + 8] = rgb[2];
-        changed = true;
+  pushUndoSnapshot();
+  try {
+    const res = await fetchJson(`/api/session/${state.sessionId}/replace_slot`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from_slot: fromSlot, to_slot: toSlot }),
+    });
+    for (let f = 0; f < state.nFaces; f += 1) {
+      if (state.faceSlots[f] === fromSlot) {
+        state.faceSlots[f] = toSlot;
       }
-      state.pendingBrushFaces.add(f);
     }
-  }
-  if (changed) colorAttr.needsUpdate = true;
-}
-
-async function flushBrushStroke() {
-  if (!state.sessionId || state.pendingBrushFaces.size === 0) return;
-  const faces = Array.from(state.pendingBrushFaces);
-  state.pendingBrushFaces.clear();
-  const res = await fetch(`/api/session/${state.sessionId}/override`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ face_indices: faces, slot: state.brushSlot }),
-  });
-  if (res.ok) {
-    const data = await res.json();
     state.hasPainted = true;
-    el.sliderPurge.disabled = false;
     el.btnResetRaw.disabled = false;
-    updatePurgeHud(data.swap_summary);
+    recolorGeometryFaces();
+    updateSwapStatsUI(res.swap_summary);
+    showToast(`Merged ${amsBayLabel(fromSlot)} (${res.replaced_count.toLocaleString()} tris) into ${amsBayLabel(toSlot)}`);
+  } catch (err) {
+    showToast(`Merge failed: ${err.message}`, true);
   }
 }
 
-let pointerDownPos = { x: 0, y: 0 };
-renderer.domElement.addEventListener('pointerdown', (e) => {
-  pointerDownPos = { x: e.clientX, y: e.clientY };
-  if (state.mode === 'brush' && e.button === 0 && solidMesh) {
-    const hit = raycastMesh(e.clientX, e.clientY);
-    if (hit) {
-      controls.enabled = false;
-      state.isBrushing = true;
-      paintBrushAtHit(hit);
+async function refreshSavedRacksPopover() {
+  if (!el.rackSavedList) return;
+  try {
+    const data = await fetchJson('/api/racks');
+    const racks = data.racks || [];
+    el.rackSavedList.innerHTML = '';
+    if (!racks.length) {
+      el.rackSavedList.innerHTML = '<span class="ctx-hint">No saved racks yet.</span>';
+      return;
+    }
+    racks.forEach((rk) => {
+      const item = document.createElement('div');
+      item.className = 'rack-saved-item';
+      const title = document.createElement('span');
+      title.textContent = `${rk.name} (${(rk.slots || []).length} bays)`;
+      const btns = document.createElement('div');
+      btns.className = 'rack-item-btns';
+
+      const loadBtn = document.createElement('button');
+      loadBtn.type = 'button';
+      loadBtn.className = 'btn-tiny';
+      loadBtn.textContent = 'Load';
+      loadBtn.addEventListener('click', async () => {
+        state.rack = rk.slots;
+        if (state.brushSlot >= state.rack.length) state.brushSlot = 0;
+        renderSpoolRack();
+        recolorGeometryFaces();
+        await pushRackToSession();
+        showToast(`Loaded rack "${rk.name}"`);
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn-tiny';
+      delBtn.textContent = 'Del';
+      delBtn.addEventListener('click', async () => {
+        await fetchJson(`/api/racks/${encodeURIComponent(rk.name)}`, { method: 'DELETE' });
+        await refreshSavedRacksPopover();
+      });
+
+      btns.append(loadBtn, delBtn);
+      item.append(title, btns);
+      el.rackSavedList.appendChild(item);
+    });
+  } catch (err) {
+    showToast(`Could not load racks: ${err.message}`, true);
+  }
+}
+
+// ------------------------------------------------------------------
+// Tool Switching & Viewport Painting (Select, Smart Fill, Brush, Height)
+// ------------------------------------------------------------------
+
+function setActiveTool(toolName) {
+  state.tool = toolName;
+  el.dockToolButtons.forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tool === toolName);
+  });
+  el.toolContexts.forEach((ctx) => {
+    ctx.hidden = ctx.dataset.for !== toolName;
+  });
+  if (cursorRing && toolName !== 'brush' && toolName !== 'fill') {
+    cursorRing.visible = false;
+  }
+  if (toolName !== 'select' && state.hoverRegionId >= 0) {
+    state.hoverRegionId = -1;
+    recolorGeometryFaces();
+  }
+  updateHeightBandVisual();
+
+  const hints = {
+    select: 'Select mode: click region to inspect, click background to clear, Alt+Click to assign',
+    fill: 'Smart Fill: click any surface to flood-fill up to crease angle',
+    brush: 'Sphere Brush: drag across surface to paint triangles',
+    height: 'Height Range: adjust Z Min/Max band and click Paint Band',
+    eyedropper: 'Eyedropper: click any triangle to sample its AMS filament bay',
+  };
+  setStatusHint(hints[toolName] || '');
+}
+
+function updatePointerNDC(ev) {
+  const rect = el.canvas.getBoundingClientRect();
+  pointerNDC.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+  pointerNDC.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+}
+
+function raycastMesh(ev) {
+  if (!mainMesh) return null;
+  updatePointerNDC(ev);
+  raycaster.setFromCamera(pointerNDC, camera);
+  const hits = raycaster.intersectObject(mainMesh, false);
+  for (let i = 0; i < hits.length; i += 1) {
+    if (hits[i].point.z <= state.clipZMm + 1e-4) {
+      return hits[i];
     }
   }
-});
+  return null;
+}
 
-renderer.domElement.addEventListener('pointermove', (e) => {
-  if (state.isBrushing && state.mode === 'brush') {
-    const hit = raycastMesh(e.clientX, e.clientY);
-    if (hit) paintBrushAtHit(hit);
-  }
-});
-
-window.addEventListener('pointerup', async (e) => {
-  if (state.isBrushing) {
-    state.isBrushing = false;
-    controls.enabled = true;
-    await flushBrushStroke();
+function updateSurfaceCursor(hit) {
+  if (!cursorRing || !hit || (state.tool !== 'brush' && state.tool !== 'fill')) {
+    if (cursorRing) cursorRing.visible = false;
     return;
   }
-  if (state.mode === 'inspect' && e.button === 0 && e.target === renderer.domElement) {
-    const moved = Math.hypot(e.clientX - pointerDownPos.x, e.clientY - pointerDownPos.y);
-    if (moved < 5) {
-      const hit = raycastMesh(e.clientX, e.clientY);
-      if (hit && hit.faceIndex != null) {
-        await inspectHitFace(hit.faceIndex);
+  const f = hit.faceIndex;
+  _tmpNormal.set(
+    state.triNormals[f * 3],
+    state.triNormals[f * 3 + 1],
+    state.triNormals[f * 3 + 2]
+  );
+  _tmpPos.copy(hit.point).addScaledVector(_tmpNormal, 0.14);
+  cursorRing.position.copy(_tmpPos);
+  cursorRing.quaternion.setFromUnitVectors(zUnit, _tmpNormal);
+  const rad = state.tool === 'brush' ? state.brushRadius : Math.max(2.0, state.meshRadius * 0.045);
+  cursorRing.scale.set(rad, rad, 1);
+  cursorRing.visible = true;
+}
+
+function applyBrushAtPoint(hitPoint) {
+  const px = hitPoint.x;
+  const py = hitPoint.y;
+  const pz = hitPoint.z;
+  const r2 = state.brushRadius * state.brushRadius;
+  const colorAttr = mainMesh.geometry.getAttribute('color');
+  const colArr = colorAttr.array;
+  const rgb = hexToRgbFloat(state.rack[state.brushSlot].color_hex);
+
+  let dirty = false;
+  for (let f = 0; f < state.nFaces; f += 1) {
+    const c = f * 3;
+    const dx = state.triCentroids[c] - px;
+    const dy = state.triCentroids[c + 1] - py;
+    const dz = state.triCentroids[c + 2] - pz;
+    if (dx * dx + dy * dy + dz * dz <= r2) {
+      if (state.faceSlots[f] !== state.brushSlot) {
+        state.faceSlots[f] = state.brushSlot;
+        state.brushChangedFaces.add(f);
+        const b = f * 9;
+        colArr[b] = rgb[0];
+        colArr[b + 1] = rgb[1];
+        colArr[b + 2] = rgb[2];
+        colArr[b + 3] = rgb[0];
+        colArr[b + 4] = rgb[1];
+        colArr[b + 5] = rgb[2];
+        colArr[b + 6] = rgb[0];
+        colArr[b + 7] = rgb[1];
+        colArr[b + 8] = rgb[2];
+        dirty = true;
       }
     }
   }
-});
+  if (dirty) colorAttr.needsUpdate = true;
+}
 
-// Rack presets
-async function refreshRackPresets() {
+async function commitBrushStroke() {
+  if (!state.sessionId || state.brushChangedFaces.size === 0) return;
+  const faceIndices = Array.from(state.brushChangedFaces);
+  state.brushChangedFaces.clear();
   try {
-    const res = await fetch('/api/racks');
-    const data = await res.json();
-    el.selectRackPreset.innerHTML = '<option value="">Saved rack presets...</option>';
-    for (const item of data.racks || []) {
-      const opt = document.createElement('option');
-      opt.value = item.name;
-      opt.textContent = `${item.name} (${item.slot_count} spools)`;
-      el.selectRackPreset.appendChild(opt);
-    }
+    const data = await fetchJson(`/api/session/${state.sessionId}/override`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ face_indices: faceIndices, slot: state.brushSlot }),
+    });
+    state.hasPainted = true;
+    el.btnResetRaw.disabled = false;
+    updateSwapStatsUI(data.swap_summary);
   } catch (err) {
-    console.warn('Failed to fetch saved racks:', err);
+    showToast(`Brush sync failed: ${err.message}`, true);
   }
 }
 
-// Wire DOM events
-el.dropzone.addEventListener('click', () => el.meshFileInput.click());
-el.dropzone.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' || e.key === ' ') {
-    e.preventDefault();
-    el.meshFileInput.click();
+async function applySmartFillAtFace(faceIndex) {
+  if (!state.sessionId) return;
+  pushUndoSnapshot();
+  setStatusHint(`Smart Fill (crease ${state.fillAngleDeg} deg)...`);
+  try {
+    const data = await fetchJson(`/api/session/${state.sessionId}/smart_fill`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        face_index: faceIndex,
+        slot: state.brushSlot,
+        crease_angle_deg: state.fillAngleDeg,
+        same_color_only: state.fillSameColor,
+      }),
+    });
+    for (const f of data.face_indices) {
+      state.faceSlots[f] = state.brushSlot;
+    }
+    state.hasPainted = true;
+    el.btnResetRaw.disabled = false;
+    recolorGeometryFaces();
+    updateSwapStatsUI(data.swap_summary);
+    setStatusHint(`Filled ${data.painted_count.toLocaleString()} faces with ${amsBayLabel(state.brushSlot)}`);
+  } catch (err) {
+    showToast(`Smart Fill failed: ${err.message}`, true);
   }
-});
-el.dropzone.addEventListener('dragover', (e) => {
-  e.preventDefault();
-  el.dropzone.classList.add('drag-over');
-});
-el.dropzone.addEventListener('dragleave', () => el.dropzone.classList.remove('drag-over'));
-el.dropzone.addEventListener('drop', (e) => {
-  e.preventDefault();
-  el.dropzone.classList.remove('drag-over');
-  const file = e.dataTransfer?.files?.[0];
-  if (file) loadMeshFile(file);
-});
-el.meshFileInput.addEventListener('change', (e) => {
-  const file = e.target.files?.[0];
-  if (file) loadMeshFile(file);
-});
-el.projectFileInput.addEventListener('change', (e) => {
-  const file = e.target.files?.[0];
-  if (file) loadMeshFile(file);
-});
+}
 
-document.querySelectorAll('.rack-size-btn').forEach((btn) => {
-  btn.addEventListener('click', () => setRackSize(Number(btn.dataset.slots)));
-});
-el.btnAddSpool.addEventListener('click', () => setRackSize(state.rack.length + 1));
-el.btnRemSpool.addEventListener('click', () => setRackSize(state.rack.length - 1));
+async function applyHeightRangePaint() {
+  if (!state.sessionId) return;
+  const zMin = parseFloat(el.heightZMin.value || '0');
+  const zMax = parseFloat(el.heightZMax.value || '10');
+  pushUndoSnapshot();
+  try {
+    const data = await fetchJson(`/api/session/${state.sessionId}/height_range`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        z_min_mm: zMin,
+        z_max_mm: zMax,
+        slot: state.brushSlot,
+      }),
+    });
+    for (const f of data.face_indices) {
+      state.faceSlots[f] = state.brushSlot;
+    }
+    state.hasPainted = true;
+    el.btnResetRaw.disabled = false;
+    recolorGeometryFaces();
+    updateSwapStatsUI(data.swap_summary);
+    showToast(`Painted ${data.painted_count.toLocaleString()} faces in Z [${Math.min(zMin, zMax).toFixed(1)}, ${Math.max(zMin, zMax).toFixed(1)}] mm`);
+  } catch (err) {
+    showToast(`Height Range failed: ${err.message}`, true);
+  }
+}
 
-el.btnSaveRack.addEventListener('click', async () => {
-  const name = window.prompt('Rack preset name:', `Custom ${state.rack.length}-Spool`);
-  if (!name || !name.trim()) return;
-  await fetch('/api/racks', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: name.trim(), slots: state.rack }),
+async function inspectHitFace(faceIndex, altAssign = false) {
+  if (!state.sessionId) return;
+  try {
+    const info = await fetchJson(`/api/session/${state.sessionId}/inspect_face/${faceIndex}`);
+    if (altAssign) {
+      pushUndoSnapshot();
+      const payload = info.region_id >= 0
+        ? { region_id: info.region_id, slot: state.brushSlot }
+        : { face_indices: [faceIndex], slot: state.brushSlot };
+      const res = await fetchJson(`/api/session/${state.sessionId}/override`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      await refreshSlotsAndState();
+      updateSwapStatsUI(res.swap_summary);
+      return;
+    }
+    renderRegionInspector(info);
+  } catch (err) {
+    showToast(`Inspect failed: ${err.message}`, true);
+  }
+}
+
+function renderRegionInspector(info) {
+  const slotObj = state.rack[info.assigned_slot] || state.rack[0];
+  state.selectedRegionId = info.region_id >= 0 ? info.region_id : -1;
+  recolorGeometryFaces();
+  const regText = info.region_id >= 0 ? `Region #${info.region_id}` : `Face #${info.face_index}`;
+  el.regionSummaryTag.textContent = regText;
+  el.regionInfo.innerHTML = `
+    <strong>${regText}</strong> · <span class="mono">${info.face_count.toLocaleString()}</span> tris · <span class="mono">${info.area_mm2} mm&sup2;</span><br>
+    Bay <strong>${amsBayLabel(info.assigned_slot)}</strong> (${slotObj ? slotObj.name : 'Unknown'})
+  `;
+
+  el.regionRecolorStrip.innerHTML = '';
+  el.regionRecolorStrip.hidden = false;
+  state.rack.forEach((sp, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `recolor-btn${idx === info.assigned_slot ? ' current' : ''}`;
+    btn.innerHTML = `<span class="mini-dot" style="background:${sp.color_hex}"></span><span>${amsBayLabel(idx)}</span>`;
+    btn.addEventListener('click', async () => {
+      pushUndoSnapshot();
+      const payload = info.region_id >= 0
+        ? { region_id: info.region_id, slot: idx }
+        : { face_indices: [info.face_index], slot: idx };
+      await fetchJson(`/api/session/${state.sessionId}/override`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      await refreshSlotsAndState();
+      info.assigned_slot = idx;
+      renderRegionInspector(info);
+    });
+    el.regionRecolorStrip.appendChild(btn);
   });
-  await refreshRackPresets();
-  el.selectRackPreset.value = name.trim();
-});
 
-el.btnLoadRack.addEventListener('click', async () => {
-  const name = el.selectRackPreset.value;
-  if (!name) return;
-  const res = await fetch('/api/racks');
-  const data = await res.json();
-  const found = (data.racks || []).find((r) => r.name === name);
-  if (found && found.slots) {
-    state.rack = found.slots;
-    renderRack();
-    recolorMeshFromSlots();
-    syncRackToServer();
-  }
-});
-
-el.btnAutoPaint.addEventListener('click', runAutoPaint);
-el.sliderPurge.addEventListener('input', () => {
-  el.outPurge.textContent = `${el.sliderPurge.value}%`;
-  scheduleOptimize();
-});
-el.selectLayerHeight.addEventListener('change', scheduleOptimize);
-el.inputMinFaces.addEventListener('change', scheduleOptimize);
-el.btnResetRaw.addEventListener('click', () => runOptimizeNow(true));
-
-el.btnModeInspect.addEventListener('click', () => {
-  state.mode = 'inspect';
-  el.btnModeInspect.classList.add('btn-active');
-  el.btnModeBrush.classList.remove('btn-active');
-  el.brushBar.hidden = true;
-  renderRack();
-});
-el.btnModeBrush.addEventListener('click', () => {
-  state.mode = 'brush';
-  el.btnModeBrush.classList.add('btn-active');
-  el.btnModeInspect.classList.remove('btn-active');
-  el.brushBar.hidden = false;
-  renderRack();
-});
-
-el.btnToggleWire.addEventListener('click', () => {
-  state.wireframe = !state.wireframe;
-  el.btnToggleWire.classList.toggle('btn-active', state.wireframe);
-  if (wireMesh) wireMesh.visible = state.wireframe;
-});
-el.btnToggleTurntable.addEventListener('click', () => {
-  state.turntable = !state.turntable;
-  el.btnToggleTurntable.classList.toggle('btn-active', state.turntable);
-});
-el.btnResetCam.addEventListener('click', () => resetCameraView());
-el.btnCloseInspector.addEventListener('click', () => {
-  el.inspectorCard.hidden = true;
-});
-
-el.btnExport3mf.addEventListener('click', () => {
-  if (!state.sessionId) return;
-  window.location.href = `/api/session/${state.sessionId}/export.3mf`;
-});
-el.btnSaveProject.addEventListener('click', () => {
-  if (!state.sessionId) return;
-  window.location.href = `/api/session/${state.sessionId}/project.amspaint`;
-});
-
-// Boot initialization
-async function init() {
-  try {
-    const [healthRes, presetsRes, samplesRes] = await Promise.all([
-      fetch('/api/health'),
-      fetch('/api/presets?slots=4'),
-      fetch('/api/samples'),
-    ]);
-
-    const health = await healthRes.json();
-    if (health.cuda_available) {
-      el.gpuPill.textContent = `GPU: ${health.gpu_name}`;
-      el.gpuPill.className = 'pill pill-ok';
-    } else {
-      el.gpuPill.textContent = 'CPU Mode (No CUDA)';
-      el.gpuPill.className = 'pill pill-warn';
+  el.siglipBars.innerHTML = '';
+  if (info.scores) {
+    const entries = Object.entries(info.scores).sort((a, b) => b[1] - a[1]);
+    const maxVal = Math.max(0.05, ...entries.map((e) => e[1]));
+    for (const [slotStr, score] of entries) {
+      const idx = parseInt(slotStr, 10);
+      const sp = state.rack[idx];
+      if (!sp) continue;
+      const pct = Math.min(100, Math.round((score / maxVal) * 100));
+      const row = document.createElement('div');
+      row.className = 'siglip-row';
+      row.innerHTML = `
+        <span>${amsBayLabel(idx)} ${sp.name.slice(0, 9)}</span>
+        <div class="siglip-bar-track"><div class="siglip-bar-fill" style="width:${pct}%;background:${sp.color_hex}"></div></div>
+        <span class="mono">${score.toFixed(2)}</span>
+      `;
+      el.siglipBars.appendChild(row);
     }
-    const slicers = health.slicers || [];
-    if (slicers.length > 0) {
-      el.slicerPill.textContent = `Slicer: ${slicers[0].name}`;
-      el.slicerPill.className = 'pill pill-ok';
-    } else {
-      el.slicerPill.textContent = 'Export ready (.3mf)';
-    }
-
-    const presetsData = await presetsRes.json();
-    state.presets = presetsData.presets || [];
-    state.presetsBySeries = presetsData.by_series || {};
-    state.rack = presetsData.default_rack?.slots || [];
-    renderRack();
-
-    const samplesData = await samplesRes.json();
-    el.sampleButtons.innerHTML = '';
-    for (const sample of samplesData.samples || []) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-sm';
-      btn.textContent = sample.label;
-      btn.addEventListener('click', () => loadSample(sample.name));
-      el.sampleButtons.appendChild(btn);
-    }
-
-    await refreshRackPresets();
-
-    const params = new URLSearchParams(window.location.search);
-    const autoSession = params.get('session');
-    const autoSample = params.get('sample');
-    if (autoSession) {
-      const sRes = await fetch(`/api/session/${encodeURIComponent(autoSession)}/state`);
-      if (sRes.ok) {
-        const sData = await sRes.json();
-        applySessionState(sData);
-        await fetchGeometryAndLoad(sData.session_id);
-      }
-    } else if (autoSample) {
-      await loadSample(autoSample);
-    }
-  } catch (err) {
-    showError(`Studio initialization failed: ${err.message}`);
   }
 }
 
-init();
+// ------------------------------------------------------------------
+// Event Wiring & Shortcuts
+// ------------------------------------------------------------------
+
+function wireEvents() {
+  document.querySelectorAll('input[type="range"]').forEach((inp) => {
+    inp.addEventListener('input', () => syncRangeProgress(inp));
+  });
+
+  // Top bar actions
+  el.btnOpenMesh.addEventListener('click', () => el.meshFileInput.click());
+  el.meshFileInput.addEventListener('change', () => {
+    const f = el.meshFileInput.files?.[0];
+    if (f) uploadMeshFile(f);
+    el.meshFileInput.value = '';
+  });
+
+  el.sampleSelect.addEventListener('change', () => {
+    if (el.sampleSelect.value) {
+      loadSampleMesh(el.sampleSelect.value, false);
+    }
+  });
+
+  el.btnLoadProject.addEventListener('click', () => el.projectFileInput.click());
+  el.projectFileInput.addEventListener('change', () => {
+    const f = el.projectFileInput.files?.[0];
+    if (f) loadProjectFile(f);
+    el.projectFileInput.value = '';
+  });
+
+  el.btnSaveProject.addEventListener('click', () => {
+    if (state.sessionId) {
+      window.location.href = `/api/session/${state.sessionId}/project.amspaint`;
+    }
+  });
+
+  el.btnExport3mf.addEventListener('click', () => {
+    if (state.sessionId) {
+      window.location.href = `/api/session/${state.sessionId}/export.3mf`;
+      showToast('Exported Bambu Studio .3mf');
+    }
+  });
+
+  el.btnShortcuts.addEventListener('click', () => {
+    el.shortcutsPopover.hidden = !el.shortcutsPopover.hidden;
+  });
+  el.btnCloseShortcuts.addEventListener('click', () => {
+    el.shortcutsPopover.hidden = true;
+  });
+
+  // Left CAD dock
+  el.dockToolButtons.forEach((btn) => {
+    btn.addEventListener('click', () => setActiveTool(btn.dataset.tool));
+  });
+  el.btnUndo.addEventListener('click', performUndo);
+  el.btnRedo.addEventListener('click', performRedo);
+  el.btnWireframe.addEventListener('click', () => {
+    state.wireframe = !state.wireframe;
+    el.btnWireframe.classList.toggle('active', state.wireframe);
+    if (wireMesh) wireMesh.visible = state.wireframe;
+  });
+  el.btnTurntable.addEventListener('click', () => {
+    state.turntable = !state.turntable;
+    el.btnTurntable.classList.toggle('active', state.turntable);
+  });
+  el.btnPlate.addEventListener('click', () => {
+    state.showPlate = !state.showPlate;
+    el.btnPlate.classList.toggle('active', state.showPlate);
+    if (plateGroup) plateGroup.visible = state.showPlate;
+  });
+  el.btnResetView.addEventListener('click', () => fitCameraView('iso'));
+  el.camIso.addEventListener('click', () => fitCameraView('iso'));
+  el.camTop.addEventListener('click', () => fitCameraView('top'));
+  el.camFront.addEventListener('click', () => fitCameraView('front'));
+  el.camSide.addEventListener('click', () => fitCameraView('side'));
+  el.shadingBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.shadingMode = btn.dataset.shading;
+      el.shadingBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      recolorGeometryFaces();
+      setStatusHint(`Shading: ${btn.textContent}`);
+    });
+  });
+
+  // Contextual tool controls
+  el.fillAngle.addEventListener('input', () => {
+    state.fillAngleDeg = parseInt(el.fillAngle.value, 10);
+    el.fillAngleVal.innerHTML = `${state.fillAngleDeg}&deg;`;
+  });
+  el.fillSameColor.addEventListener('change', () => {
+    state.fillSameColor = el.fillSameColor.checked;
+  });
+  el.brushRadius.addEventListener('input', () => {
+    state.brushRadius = parseFloat(el.brushRadius.value);
+    el.brushRadiusVal.textContent = `${state.brushRadius.toFixed(1)} mm`;
+  });
+  el.heightZMin.addEventListener('input', updateHeightBandVisual);
+  el.heightZMax.addEventListener('input', updateHeightBandVisual);
+  el.btnApplyHeight.addEventListener('click', applyHeightRangePaint);
+
+  // Z-Layer clipping scrubber
+  el.clipRange.addEventListener('input', () => {
+    const lh = parseFloat(el.sliderLayerHeight.value || '0.20');
+    applyLayerClip(parseInt(el.clipRange.value, 10), parseInt(el.clipRange.max, 10), lh);
+  });
+  el.btnClipReset.addEventListener('click', resetClipToTop);
+
+  // Swap histogram hover
+  el.swapHistogram.addEventListener('mousemove', (ev) => {
+    const profile = state.lastSwapSummary?.after_stats?.layer_swap_profile;
+    if (!profile || !profile.length) return;
+    const rect = el.swapHistogram.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(0.9999, (ev.clientX - rect.left) / rect.width));
+    const bin = Math.floor(frac * profile.length);
+    const totalLayers = state.lastSwapSummary.after_stats.total_layers || profile.length;
+    const layerNum = Math.max(1, Math.min(totalLayers, Math.round(frac * totalLayers) + 1));
+    const lh = state.lastSwapSummary.after_stats.layer_height_mm || 0.2;
+    el.histHoverReadout.textContent = `L${layerNum} (${(layerNum * lh).toFixed(1)}mm) · ${profile[bin]} spools`;
+  });
+  el.swapHistogram.addEventListener('mouseleave', () => {
+    el.histHoverReadout.textContent = 'Hover layers';
+  });
+
+  // Rack controls
+  el.rackPresetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      applyRackSize(parseInt(btn.dataset.slots, 10));
+    });
+  });
+  el.btnAddSpool.addEventListener('click', async () => {
+    if (state.rack.length >= 16 || !state.presets.length) return;
+    const p = state.presets[state.rack.length % state.presets.length];
+    state.rack.push({
+      slot_index: state.rack.length,
+      name: p.name,
+      color_hex: p.color_hex,
+      filament_type: p.filament_type,
+      vendor: p.vendor,
+      filament_settings_id: p.filament_settings_id,
+      preset_id: p.id,
+      prompt: '',
+      nozzle_temp_c: p.nozzle_temp_c,
+      bed_temp_c: p.bed_temp_c,
+      flush_multiplier: p.flush_multiplier,
+    });
+    renderSpoolRack();
+    await pushRackToSession();
+  });
+  el.btnRemoveSpool.addEventListener('click', async () => {
+    if (state.rack.length <= 1) return;
+    state.rack.pop();
+    if (state.brushSlot >= state.rack.length) state.brushSlot = state.rack.length - 1;
+    renderSpoolRack();
+    recolorGeometryFaces();
+    await pushRackToSession();
+  });
+  el.btnRackPresets.addEventListener('click', async () => {
+    el.rackPopover.hidden = !el.rackPopover.hidden;
+    if (!el.rackPopover.hidden) {
+      if (!el.rackPresetName.value && state.meshMeta) {
+        el.rackPresetName.value = `${el.meshBadge.textContent.replace(/\.[^.]+$/, '')} AMS`;
+      }
+      await refreshSavedRacksPopover();
+    }
+  });
+  el.btnSaveRack.addEventListener('click', async () => {
+    const rawName = (el.rackPresetName.value || '').trim() || 'Custom AMS';
+    await fetchJson('/api/racks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: rawName, slots: state.rack }),
+    });
+    el.rackPresetName.value = '';
+    await refreshSavedRacksPopover();
+    showToast(`Saved rack "${rawName}"`);
+  });
+
+  // Auto-Paint & Optimizers
+  el.viewPresetBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.numViews = parseInt(btn.dataset.views, 10);
+      el.viewPresetBtns.forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+  el.btnAutoPaint.addEventListener('click', startAutoPaint);
+
+  el.sliderPurge.addEventListener('input', () => {
+    el.sliderPurgeVal.textContent = `${el.sliderPurge.value}%`;
+    scheduleOptimize(false);
+  });
+  el.sliderLayerHeight.addEventListener('input', () => {
+    el.layerHeightVal.textContent = `${Number(el.sliderLayerHeight.value).toFixed(2)}mm`;
+    resetClipToTop();
+    scheduleOptimize(false);
+  });
+  el.sliderMinFaces.addEventListener('input', () => {
+    el.minFacesVal.textContent = el.sliderMinFaces.value;
+    scheduleOptimize(false);
+  });
+  el.sliderFlushGrams.addEventListener('input', () => {
+    el.flushGramsVal.textContent = `${Number(el.sliderFlushGrams.value).toFixed(2)} g`;
+    scheduleOptimize(false);
+  });
+  el.btnResetRaw.addEventListener('click', () => {
+    pushUndoSnapshot();
+    runOptimize(true);
+  });
+
+  // Canvas pointer & paint interaction
+  let downPos = { x: 0, y: 0 };
+  el.canvas.addEventListener('pointerdown', (ev) => {
+    downPos = { x: ev.clientX, y: ev.clientY };
+    if (ev.button !== 0 || !mainMesh) return;
+
+    if (state.tool === 'brush') {
+      const hit = raycastMesh(ev);
+      if (hit) {
+        controls.enabled = false;
+        state.isBrushing = true;
+        state.brushChangedFaces.clear();
+        pushUndoSnapshot();
+        applyBrushAtPoint(hit.point);
+      }
+    }
+  });
+
+  el.canvas.addEventListener('pointermove', (ev) => {
+    if (!mainMesh) return;
+    const hit = raycastMesh(ev);
+    updateSurfaceCursor(hit);
+    if (state.isBrushing && state.tool === 'brush' && hit) {
+      applyBrushAtPoint(hit.point);
+    } else if (state.tool === 'select' && state.faceRegions) {
+      const nextHover = hit ? state.faceRegions[hit.faceIndex] : -1;
+      if (nextHover !== state.hoverRegionId) {
+        state.hoverRegionId = nextHover;
+        recolorGeometryFaces();
+      }
+    }
+  });
+
+  window.addEventListener('pointerup', async (ev) => {
+    if (state.isBrushing) {
+      state.isBrushing = false;
+      controls.enabled = true;
+      await commitBrushStroke();
+      return;
+    }
+
+    if (ev.target !== el.canvas || ev.button !== 0 || !mainMesh) return;
+    const moved = Math.hypot(ev.clientX - downPos.x, ev.clientY - downPos.y);
+    if (moved > 5) return;
+
+    const hit = raycastMesh(ev);
+    if (!hit) {
+      if (state.tool === 'select' && state.selectedRegionId >= 0) {
+        state.selectedRegionId = -1;
+        recolorGeometryFaces();
+        el.regionSummaryTag.textContent = '--';
+        el.regionInfo.textContent = 'Click any triangle in Select mode to inspect region telemetry and SigLIP scores.';
+        el.regionRecolorStrip.hidden = true;
+        el.siglipBars.innerHTML = '';
+      }
+      return;
+    }
+    if (state.tool === 'fill') {
+      await applySmartFillAtFace(hit.faceIndex);
+    } else if (state.tool === 'eyedropper') {
+      const picked = state.faceSlots[hit.faceIndex];
+      setActiveSpool(picked);
+      setStatusHint(`Sampled ${amsBayLabel(picked)} (${state.rack[picked]?.name || ''})`);
+    } else if (state.tool === 'select') {
+      await inspectHitFace(hit.faceIndex, ev.altKey);
+    }
+  });
+
+  el.canvas.addEventListener('pointerleave', () => {
+    if (cursorRing) cursorRing.visible = false;
+    if (state.hoverRegionId >= 0) {
+      state.hoverRegionId = -1;
+      recolorGeometryFaces();
+    }
+  });
+
+  // Drag & drop files onto viewport
+  el.viewportArea.addEventListener('dragover', (ev) => {
+    ev.preventDefault();
+    el.dragOverlay.hidden = false;
+  });
+  el.viewportArea.addEventListener('dragleave', (ev) => {
+    if (ev.target === el.dragOverlay) el.dragOverlay.hidden = true;
+  });
+  el.viewportArea.addEventListener('drop', (ev) => {
+    ev.preventDefault();
+    el.dragOverlay.hidden = true;
+    const f = ev.dataTransfer?.files?.[0];
+    if (!f) return;
+    if (f.name.toLowerCase().endsWith('.amspaint') || f.name.toLowerCase().endsWith('.json')) {
+      loadProjectFile(f);
+    } else {
+      uploadMeshFile(f);
+    }
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener('keydown', (ev) => {
+    const tag = (ev.target?.tagName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+      ev.preventDefault();
+      if (ev.shiftKey) performRedo();
+      else performUndo();
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'y') {
+      ev.preventDefault();
+      performRedo();
+      return;
+    }
+
+    const k = ev.key.toLowerCase();
+    if (k === 'v') setActiveTool('select');
+    else if (k === 'f') setActiveTool('fill');
+    else if (k === 'b') setActiveTool('brush');
+    else if (k === 'h') setActiveTool('height');
+    else if (k === 'i') setActiveTool('eyedropper');
+    else if (k === 'w') el.btnWireframe.click();
+    else if (k === 't') el.btnTurntable.click();
+    else if (k === 'g') el.btnPlate.click();
+    else if (k === 'r') fitCameraView('iso');
+    else if (k === '[') {
+      state.brushRadius = Math.max(1, state.brushRadius - 1);
+      el.brushRadius.value = String(state.brushRadius);
+      el.brushRadiusVal.textContent = `${state.brushRadius.toFixed(1)} mm`;
+      syncRangeProgress(el.brushRadius);
+    } else if (k === ']') {
+      state.brushRadius = Math.min(25, state.brushRadius + 1);
+      el.brushRadius.value = String(state.brushRadius);
+      el.brushRadiusVal.textContent = `${state.brushRadius.toFixed(1)} mm`;
+      syncRangeProgress(el.brushRadius);
+    } else if (k >= '1' && k <= '9') {
+      const idx = parseInt(k, 10) - 1;
+      if (idx < state.rack.length) setActiveSpool(idx);
+    }
+  });
+}
+
+// ------------------------------------------------------------------
+// Boot
+// ------------------------------------------------------------------
+
+syncAllRanges();
+setupStudioScene();
+wireEvents();
+setActiveTool('select');
+loadEnvironmentAndCatalog().catch((err) => {
+  showToast(`Startup error: ${err.message}`, true);
+});

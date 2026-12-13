@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 import queue
 import shutil
@@ -13,7 +14,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,7 +22,7 @@ from typing import Any
 
 import numpy as np
 import trimesh
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
@@ -35,6 +36,7 @@ from amspaint.optimize.swap_planner import OptimizationResult, SwapPlanner, Swap
 from amspaint.presets.spools import (
     FILAMENT_PRESETS,
     SpoolRack,
+    SpoolSlot,
     default_rack,
     presets_by_series,
 )
@@ -485,14 +487,62 @@ class StudioSession:
     after_stats: SwapStats | None = None
     merged_island_count: int = 0
     last_opt_ms: float = 0.0
+    _face_adj: list[list[tuple[int, float]]] | None = None
+    _face_centroids_z: np.ndarray | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def get_face_adjacency(self) -> tuple[list[list[tuple[int, float]]], np.ndarray]:
+        """Lazily build per-face ``(neighbor, dihedral_rad)`` graph and face Z centroids."""
+        if self._face_adj is None or self._face_centroids_z is None:
+            mesh = self.bundle.full_mesh
+            n_faces = len(mesh.faces)
+            adj: list[list[tuple[int, float]]] = [[] for _ in range(n_faces)]
+            pairs = np.asarray(mesh.face_adjacency, dtype=np.int64)
+            angles = np.asarray(mesh.face_adjacency_angles, dtype=np.float64)
+            for (u, v), ang in zip(pairs.tolist(), angles.tolist()):
+                adj[u].append((v, ang))
+                adj[v].append((u, ang))
+            verts = np.asarray(mesh.vertices, dtype=np.float64)
+            faces = np.asarray(mesh.faces, dtype=np.int64)
+            self._face_adj = adj
+            self._face_centroids_z = verts[faces, 2].mean(axis=1)
+        return self._face_adj, self._face_centroids_z
+
+    def spool_usage(self) -> list[dict[str, Any]]:
+        """Compute per-bay triangle count, area percentage, and footprint."""
+        n_slots = len(self.rack.slots)
+        n_faces = max(1, len(self.face_slots))
+        if len(self.face_slots) > 0:
+            clamped = np.clip(self.face_slots, 0, n_slots - 1)
+            counts = np.bincount(clamped, minlength=n_slots)
+            areas = np.bincount(clamped, weights=self.planner.tri_area, minlength=n_slots)
+        else:
+            counts = np.zeros(n_slots, dtype=np.int64)
+            areas = np.zeros(n_slots, dtype=np.float64)
+        rows: list[dict[str, Any]] = []
+        for idx, slot in enumerate(self.rack.slots):
+            fc = int(counts[idx])
+            rows.append(
+                {
+                    "slot_index": slot.slot_index,
+                    "ams_label": slot.ams_label,
+                    "name": slot.name,
+                    "color_hex": slot.color_hex,
+                    "face_count": fc,
+                    "face_pct": round(100.0 * fc / n_faces, 1),
+                    "area_mm2": round(float(areas[idx]), 2),
+                }
+            )
+        return rows
 
     def swap_summary(self) -> dict[str, Any]:
         after = self.after_stats or self.planner.analyze(self.face_slots)
         before = self.before_stats or self.planner.analyze(self.raw_face_slots)
-        return _build_swap_summary(
+        summary = _build_swap_summary(
             before, after, self.merged_island_count, self.last_opt_ms
         )
+        summary["spool_usage"] = self.spool_usage()
+        return summary
 
     def to_state_dict(self) -> dict[str, Any]:
         st = self.bundle.stats
@@ -517,6 +567,7 @@ class StudioSession:
                 "min_faces": self.min_faces,
                 "min_area_mm2": self.min_area_mm2,
                 "slider": self.slider,
+                "flush_grams_per_swap": self.flush_grams_per_swap,
             },
             "swap_summary": self.swap_summary(),
             "regions": self.regions,
@@ -591,6 +642,7 @@ class PaintRequest(BaseModel):
     min_faces: int = Field(12, ge=0, le=5000)
     min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
     slider: float = Field(0.5, ge=0.0, le=1.0)
+    flush_grams_per_swap: float = Field(0.45, ge=0.0, le=10.0)
 
 
 class OptimizeRequest(BaseModel):
@@ -606,6 +658,123 @@ class OverrideRequest(BaseModel):
     region_id: int | None = None
     face_indices: list[int] | None = None
     slot: int = Field(..., ge=0, le=15)
+
+
+class SmartFillRequest(BaseModel):
+    face_index: int = Field(..., ge=0)
+    slot: int = Field(..., ge=0, le=15)
+    crease_angle_deg: float = Field(30.0, ge=1.0, le=180.0)
+    same_color_only: bool = False
+
+
+class HeightRangeRequest(BaseModel):
+    z_min_mm: float
+    z_max_mm: float
+    slot: int = Field(..., ge=0, le=15)
+
+
+class ReplaceSlotRequest(BaseModel):
+    from_slot: int = Field(..., ge=0, le=15)
+    to_slot: int = Field(..., ge=0, le=15)
+
+
+SAMPLE_PRESETS: dict[str, dict[str, Any]] = {
+    "3dbenchy.stl": {
+        "order": 0,
+        "label": "3DBenchy",
+        "description": "Creative Tools 3D printer torture boat (60 x 31 x 48 mm)",
+        "license": "CC0 1.0",
+        "spools": [
+            ("bambu_pla_basic_red", "lower boat hull, curved ship bow, keel"),
+            ("bambu_pla_basic_jade_white", "cabin walls, wheelhouse, arch doorway"),
+            ("bambu_pla_matte_charcoal", "cabin roof, round smokestack chimney"),
+            ("bambu_pla_basic_yellow", "small stern crate, hawsehole ring"),
+        ],
+    },
+    "spot_cow.stl": {
+        "order": 1,
+        "label": "Spot the Cow",
+        "description": "Keenan Crane watertight smooth cow (75 mm)",
+        "license": "CC0 1.0",
+        "spools": [
+            ("bambu_pla_basic_jade_white", "cow torso, wide body, round back"),
+            ("bambu_pla_matte_charcoal", "four short legs, hooves, little tail"),
+            ("bambu_pla_matte_sakura_pink", "cow head, rounded snout muzzle, nose"),
+            ("bambu_pla_matte_desert_tan", "small horns, pointed ears"),
+        ],
+    },
+    "bob_duck.stl": {
+        "order": 2,
+        "label": "Bob the Duck",
+        "description": "Keenan Crane watertight swim-ring duck (70 mm)",
+        "license": "CC0 1.0",
+        "spools": [
+            ("bambu_pla_basic_yellow", "torus swim ring, round float tube"),
+            ("bambu_pla_basic_orange", "duck head, flat wide beak bill"),
+            ("bambu_pla_matte_charcoal", "pointed tail tip, rear hump"),
+            ("bambu_pla_basic_jade_white", "chest contour, neck base"),
+        ],
+    },
+    "blub_goldfish.stl": {
+        "order": 3,
+        "label": "Blub the Goldfish",
+        "description": "Keenan Crane watertight cartoon goldfish (75 mm)",
+        "license": "CC0 1.0",
+        "spools": [
+            ("bambu_pla_basic_orange", "plump fish body, round head"),
+            ("bambu_pla_basic_jade_white", "forked tail fin, caudal fin"),
+            ("bambu_pla_basic_yellow", "tall dorsal fin, pectoral side fins"),
+            ("bambu_pla_matte_charcoal", "fish eye, mouth crease"),
+        ],
+    },
+}
+
+
+def _build_sample_rack(filename: str) -> SpoolRack:
+    preset = SAMPLE_PRESETS.get(filename)
+    if not preset:
+        return default_rack(4)
+    slots = [
+        SpoolSlot.from_preset(idx, preset_id, prompt=prompt)
+        for idx, (preset_id, prompt) in enumerate(preset["spools"])
+    ]
+    return SpoolRack(name=f"{preset['label']} AMS", slots=slots)
+
+
+def _apply_manual_face_slots(
+    session: StudioSession,
+    face_indices: np.ndarray | list[int],
+    slot: int,
+    *,
+    region_id: int | None = None,
+) -> np.ndarray:
+    """Shared manual painting path updating face_slots, overrides, and swap stats."""
+    n_faces = len(session.face_slots)
+    if not 0 <= slot < len(session.rack.slots):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Slot {slot} out of range for {len(session.rack.slots)}-spool rack.",
+        )
+
+    arr = np.asarray(face_indices, dtype=np.int64)
+    arr = arr[(arr >= 0) & (arr < n_faces)]
+    if arr.size == 0:
+        return arr
+
+    session.face_slots[arr] = slot
+    for f_idx in arr.tolist():
+        session.manual_face_overrides[f_idx] = slot
+
+    if region_id is not None:
+        session.region_slots[region_id] = slot
+        for r in session.regions:
+            if r["region_id"] == region_id:
+                r["assigned_slot"] = slot
+                r["reason"] = "manual override"
+
+    session.has_painted = True
+    session.after_stats = session.planner.analyze(session.face_slots)
+    return arr
 
 
 # ---------------------------------------------------------------------------
@@ -716,16 +885,30 @@ def create_app(
     def api_samples() -> dict[str, Any]:
         samples: list[dict[str, Any]] = []
         if resolved_examples.exists():
-            for p in sorted(resolved_examples.iterdir()):
-                if p.is_file() and p.suffix.lower() in {".stl", ".obj", ".3mf", ".ply"}:
-                    label = p.stem.replace("_", " ").title()
-                    samples.append(
-                        {
-                            "name": p.name,
-                            "label": label,
-                            "size_bytes": p.stat().st_size,
-                        }
-                    )
+            paths = [
+                p
+                for p in resolved_examples.iterdir()
+                if p.is_file() and p.suffix.lower() in {".stl", ".obj", ".3mf", ".ply"}
+            ]
+            paths.sort(
+                key=lambda p: (
+                    SAMPLE_PRESETS.get(p.name, {}).get("order", 99),
+                    p.name.lower(),
+                )
+            )
+            for p in paths:
+                meta = SAMPLE_PRESETS.get(p.name)
+                label = meta["label"] if meta else p.stem.replace("_", " ").title()
+                samples.append(
+                    {
+                        "name": p.name,
+                        "label": label,
+                        "description": meta["description"] if meta else "",
+                        "license": meta["license"] if meta else "Custom",
+                        "size_bytes": p.stat().st_size,
+                        "recommended_rack": _build_sample_rack(p.name).to_dict(),
+                    }
+                )
         return {"samples": samples}
 
     @app.post("/api/mesh/upload")
@@ -771,7 +954,7 @@ def create_app(
         sample_path = resolved_examples / safe_name
         if not sample_path.exists():
             raise HTTPException(status_code=404, detail=f"Sample not found: {safe_name}")
-        rack = default_rack(4)
+        rack = _build_sample_rack(safe_name)
         if rack_body and rack_body.get("slots"):
             try:
                 rack = SpoolRack.from_dict(rack_body)
@@ -872,7 +1055,7 @@ def create_app(
                     min_faces=req.min_faces,
                     min_area_mm2=req.min_area_mm2,
                     slider=req.slider,
-                    flush_grams_per_swap=session.flush_grams_per_swap,
+                    flush_grams_per_swap=req.flush_grams_per_swap,
                     progress_cb=lambda st, fr, msg: _publish_job_event(
                         job,
                         {
@@ -893,6 +1076,7 @@ def create_app(
                     session.min_faces = req.min_faces
                     session.min_area_mm2 = req.min_area_mm2
                     session.slider = req.slider
+                    session.flush_grams_per_swap = req.flush_grams_per_swap
                     session.manual_face_overrides.clear()
                     session.before_stats = res.optimization.before_stats
                     session.after_stats = res.optimization.after_stats
@@ -1029,39 +1213,139 @@ def create_app(
     def api_override_session(session_id: str, req: OverrideRequest) -> dict[str, Any]:
         session = _require_session(session_id)
         with session.lock:
+            if req.region_id is not None:
+                indices = np.flatnonzero(session.face_regions == req.region_id)
+                _apply_manual_face_slots(session, indices, req.slot, region_id=req.region_id)
+            elif req.face_indices:
+                _apply_manual_face_slots(session, req.face_indices, req.slot)
+            else:
+                raise HTTPException(status_code=400, detail="Provide region_id or face_indices.")
+
+            return {
+                "swap_summary": session.swap_summary(),
+                "regions": session.regions,
+            }
+
+    @app.post("/api/session/{session_id}/smart_fill")
+    def api_smart_fill(session_id: str, req: SmartFillRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
             n_faces = len(session.face_slots)
-            if req.slot >= len(session.rack.slots):
+            if not 0 <= req.face_index < n_faces:
+                raise HTTPException(status_code=404, detail=f"Face {req.face_index} out of range.")
+            if not 0 <= req.slot < len(session.rack.slots):
                 raise HTTPException(
                     status_code=400,
                     detail=f"Slot {req.slot} out of range for {len(session.rack.slots)}-spool rack.",
                 )
 
-            if req.region_id is not None:
-                mask = session.face_regions == req.region_id
-                indices = np.flatnonzero(mask)
-                session.face_slots[mask] = req.slot
-                session.region_slots[req.region_id] = req.slot
-                for f_idx in indices.tolist():
-                    session.manual_face_overrides[f_idx] = req.slot
-                for r in session.regions:
-                    if r["region_id"] == req.region_id:
-                        r["assigned_slot"] = req.slot
-                        r["reason"] = "manual override"
-            elif req.face_indices:
-                valid = [i for i in req.face_indices if 0 <= i < n_faces]
-                if valid:
-                    session.face_slots[valid] = req.slot
-                    for f_idx in valid:
-                        session.manual_face_overrides[f_idx] = req.slot
-            else:
-                raise HTTPException(status_code=400, detail="Provide region_id or face_indices.")
+            adj, _ = session.get_face_adjacency()
+            max_angle = math.radians(req.crease_angle_deg)
+            start_slot = int(session.face_slots[req.face_index])
 
-            session.has_painted = True
-            session.after_stats = session.planner.analyze(session.face_slots)
+            visited = bytearray(n_faces)
+            visited[req.face_index] = 1
+            q: deque[int] = deque([req.face_index])
+            filled: list[int] = [req.face_index]
+            slots_arr = session.face_slots
+
+            while q:
+                cur = q.popleft()
+                for nb, ang in adj[cur]:
+                    if visited[nb] or ang > max_angle:
+                        continue
+                    if req.same_color_only and int(slots_arr[nb]) != start_slot:
+                        continue
+                    visited[nb] = 1
+                    q.append(nb)
+                    filled.append(nb)
+
+            applied = _apply_manual_face_slots(session, filled, req.slot)
             return {
+                "painted_count": int(applied.size),
+                "face_indices": applied.tolist(),
                 "swap_summary": session.swap_summary(),
-                "regions": session.regions,
             }
+
+    @app.post("/api/session/{session_id}/height_range")
+    def api_height_range(session_id: str, req: HeightRangeRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            if not 0 <= req.slot < len(session.rack.slots):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Slot {req.slot} out of range for {len(session.rack.slots)}-spool rack.",
+                )
+            _, cz = session.get_face_adjacency()
+            z_floor = session.planner.z0
+            lo = min(req.z_min_mm, req.z_max_mm)
+            hi = max(req.z_min_mm, req.z_max_mm)
+            z_rel = cz - z_floor
+            indices = np.flatnonzero((z_rel >= lo) & (z_rel <= hi))
+            applied = _apply_manual_face_slots(session, indices, req.slot)
+            return {
+                "painted_count": int(applied.size),
+                "face_indices": applied.tolist(),
+                "swap_summary": session.swap_summary(),
+            }
+
+    @app.post("/api/session/{session_id}/replace_slot")
+    def api_replace_slot(session_id: str, req: ReplaceSlotRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            n_slots = len(session.rack.slots)
+            if not (0 <= req.from_slot < n_slots and 0 <= req.to_slot < n_slots):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Slots must be in 0..{n_slots - 1}.",
+                )
+            if req.from_slot == req.to_slot:
+                return {"replaced_count": 0, "swap_summary": session.swap_summary()}
+            indices = np.flatnonzero(session.face_slots == req.from_slot)
+            applied = _apply_manual_face_slots(session, indices, req.to_slot)
+            return {
+                "replaced_count": int(applied.size),
+                "swap_summary": session.swap_summary(),
+            }
+
+    @app.post("/api/session/{session_id}/slots")
+    async def api_set_slots(session_id: str, request: Request) -> dict[str, Any]:
+        session = _require_session(session_id)
+        content_type = request.headers.get("content-type", "").lower()
+        body = await request.body()
+
+        with session.lock:
+            n_faces = len(session.face_slots)
+            n_slots = len(session.rack.slots)
+            if "application/json" in content_type:
+                try:
+                    data = json.loads(body.decode("utf-8"))
+                    arr = np.asarray(data["slots"], dtype=np.int32)
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid JSON slots: {exc}") from exc
+            else:
+                expected_bytes = n_faces * 4
+                if len(body) != expected_bytes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Expected {expected_bytes} int32 bytes, got {len(body)}.",
+                    )
+                arr = np.frombuffer(body, dtype=np.int32).copy()
+
+            if arr.shape != (n_faces,):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Expected {n_faces} slots, got {arr.shape}.",
+                )
+            arr = np.clip(arr, 0, max(0, n_slots - 1))
+            session.face_slots = arr
+            session.manual_face_overrides.clear()
+            diff_idx = np.flatnonzero(arr != session.raw_face_slots)
+            for idx in diff_idx.tolist():
+                session.manual_face_overrides[idx] = int(arr[idx])
+            session.has_painted = bool(diff_idx.size > 0 or session.has_painted)
+            session.after_stats = session.planner.analyze(arr)
+            return {"swap_summary": session.swap_summary()}
 
     @app.get("/api/session/{session_id}/inspect_face/{face_index}")
     def api_inspect_face(session_id: str, face_index: int) -> dict[str, Any]:
@@ -1259,5 +1543,17 @@ def create_app(
         resolved_racks.parent.mkdir(parents=True, exist_ok=True)
         resolved_racks.write_text(json.dumps({"racks": updated}, indent=2), encoding="utf-8")
         return {"saved": rack.name, "count": len(updated)}
+
+    @app.delete("/api/racks/{rack_name}")
+    def api_delete_rack(rack_name: str) -> dict[str, Any]:
+        if not resolved_racks.exists():
+            return {"deleted": rack_name, "count": 0}
+        try:
+            existing = json.loads(resolved_racks.read_text(encoding="utf-8")).get("racks", [])
+        except Exception:
+            existing = []
+        remaining = [r for r in existing if r.get("name") != rack_name]
+        resolved_racks.write_text(json.dumps({"racks": remaining}, indent=2), encoding="utf-8")
+        return {"deleted": rack_name, "count": len(remaining)}
 
     return app

@@ -29,6 +29,7 @@ class RenderConfig:
     ortho_half_extent: float = 1.25
     background_rgb: tuple[int, int, int] = (255, 255, 255)
     double_sided: bool = True
+    up_axis: Literal["z", "y"] = "z"
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,7 +171,11 @@ def _look_at(eye: np.ndarray, target: np.ndarray, up: np.ndarray) -> np.ndarray:
 
     up_norm = up / max(float(np.linalg.norm(up)), 1e-8)
     if abs(float(np.dot(forward, up_norm))) > 0.98:
-        up_norm = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        up_norm = (
+            np.array([0.0, 1.0, 0.0], dtype=np.float64)
+            if abs(float(up_norm[2])) > 0.9
+            else np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        )
 
     right = np.cross(forward, up_norm)
     right = right / max(float(np.linalg.norm(right)), 1e-8)
@@ -219,6 +224,7 @@ def fibonacci_sphere_views(
     projection: Literal["perspective", "orthographic"] = "perspective",
     ortho_half_extent: float = 1.25,
     aspect: float = 1.0,
+    up_axis: Literal["z", "y"] = "z",
 ) -> list[CameraView]:
     """Generate evenly distributed Fibonacci sphere viewpoints around the origin."""
     if num_views < 1:
@@ -226,7 +232,11 @@ def fibonacci_sphere_views(
 
     golden_angle = math.pi * (3.0 - math.sqrt(5.0))
     target = np.zeros(3, dtype=np.float64)
-    up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    up = (
+        np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        if up_axis == "z"
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
 
     near = 0.05
     far = max(20.0, camera_distance * 4.0)
@@ -238,13 +248,19 @@ def fibonacci_sphere_views(
     views: list[CameraView] = []
     for idx in range(num_views):
         # Midpoint sampling avoids exact poles while maintaining uniform area spacing
-        y = 1.0 - 2.0 * ((idx + 0.5) / float(num_views))
-        radius_xz = math.sqrt(max(0.0, 1.0 - y * y))
+        polar = 1.0 - 2.0 * ((idx + 0.5) / float(num_views))
+        radius_eq = math.sqrt(max(0.0, 1.0 - polar * polar))
         theta = golden_angle * idx
-        direction = np.array(
-            [math.cos(theta) * radius_xz, y, math.sin(theta) * radius_xz],
-            dtype=np.float64,
-        )
+        if up_axis == "z":
+            direction = np.array(
+                [math.cos(theta) * radius_eq, math.sin(theta) * radius_eq, polar],
+                dtype=np.float64,
+            )
+        else:
+            direction = np.array(
+                [math.cos(theta) * radius_eq, polar, math.sin(theta) * radius_eq],
+                dtype=np.float64,
+            )
         eye = direction * float(camera_distance)
         view_mat = _look_at(eye, target, up)
         views.append(
@@ -389,6 +405,7 @@ class ModernGLRenderer:
             projection=cfg.projection,
             ortho_half_extent=cfg.ortho_half_extent,
             aspect=1.0,
+            up_axis=cfg.up_axis,
         )
 
         if cfg.double_sided:

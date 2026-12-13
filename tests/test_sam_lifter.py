@@ -19,7 +19,7 @@ from amspaint.segment.sam_lifter import (
     _refine_and_smooth_regions,
 )
 
-EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 def test_combine_bmasks_overwrites_smaller_on_larger_and_masks_background() -> None:
@@ -75,7 +75,7 @@ def test_cross_view_leiden_lifting_and_refinement() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for SAM 2.1 test")
 def test_sam2_gpu_segmentation_on_cube_sphere() -> None:
-    bundle = load_and_prepare_mesh(EXAMPLES_DIR / "cube_sphere.stl")
+    bundle = load_and_prepare_mesh(FIXTURES_DIR / "cube_sphere.stl")
     views = render_multiview(
         bundle.proxy_mesh,
         config=RenderConfig(num_views=8, image_size=512),
