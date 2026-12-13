@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install OpenGL / EGL system libraries for headless ModernGL
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libgl1 libegl1 libgles2 libgl1-mesa-dri xvfb
+
+      - name: Install CPU dependencies and package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.6.0 torchvision==0.21.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install ".[dev]" ruff
+
+      - name: Compile check and Ruff lint
+        run: |
+          python -m compileall -q src tests
+          ruff check src tests
+
+      - name: Run CPU test suite (GPU tests skipped cleanly without CUDA)
+        run: |
+          xvfb-run -a python -m pytest tests -v
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel and verify bundled static/vendor assets
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build
+          python -m twine check dist/*
+          python -c "import zipfile, glob; z = zipfile.ZipFile(glob.glob('dist/*.whl')[0]); names = z.namelist(); assert any('amspaint/static/index.html' in n for n in names); assert any('amspaint/static/vendor/three.module.js' in n for n in names); print('Wheel OK:', len(names), 'files')"

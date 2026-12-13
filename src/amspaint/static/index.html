@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>AMSPaint Studio: GPU Multi-Color 3D Auto-Painter</title>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/static/vendor/three.module.js"
+      }
+    }
+  </script>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" viewBox="0 0 28 28" width="26" height="26" aria-hidden="true">
+          <polygon points="14,2 25,8.5 25,19.5 14,26 3,19.5 3,8.5" fill="none" stroke="currentColor" stroke-width="2"/>
+          <polygon points="14,2 25,8.5 14,14 3,8.5" fill="currentColor" fill-opacity="0.35"/>
+          <polygon points="14,14 25,8.5 25,19.5 14,26" fill="#22c55e" fill-opacity="0.55"/>
+          <polygon points="3,8.5 14,14 14,26 3,19.5" fill="#f59e0b" fill-opacity="0.55"/>
+        </svg>
+        <div>
+          <h1>AMSPaint Studio</h1>
+          <p class="subtitle">Offline RTX 4090 SAM 2.1 + SigLIP Multi-Color Painting for Bambu Studio &amp; OrcaSlicer</p>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="gpu-pill" class="pill">Checking GPU...</span>
+        <span id="slicer-pill" class="pill">Checking slicers...</span>
+        <label class="btn btn-sm" for="project-file-input" title="Load saved .amspaint project">
+          Load Project
+          <input id="project-file-input" type="file" accept=".amspaint,.json" class="visually-hidden">
+        </label>
+        <button type="button" id="btn-save-project" class="btn btn-sm" disabled>Save .amspaint</button>
+        <button type="button" id="btn-export-3mf" class="btn btn-success btn-sm" disabled>Export .3mf</button>
+      </div>
+    </header>
+
+    <div class="workspace">
+      <aside class="control-rail" aria-label="Model, Spool Rack, and Optimization Controls">
+        <!-- 1. Mesh Input -->
+        <section class="card">
+          <div class="card-head">
+            <h2>1. 3D Model</h2>
+            <span id="mesh-badge" class="pill">No mesh</span>
+          </div>
+
+          <div id="dropzone" class="dropzone" tabindex="0" role="button" aria-label="Drop STL, OBJ, 3MF, or AMSPaint file or click to browse">
+            <input id="mesh-file-input" type="file" accept=".stl,.obj,.3mf,.ply,.amspaint" class="visually-hidden">
+            <p class="drop-title">Drop .STL, .OBJ, .3MF, or .amspaint here</p>
+            <p class="drop-hint">Meshes over 100k triangles auto-decimate for GPU segmentation and project back to full resolution</p>
+          </div>
+
+          <div class="sample-row">
+            <span class="sample-label">Samples:</span>
+            <div id="sample-buttons" class="sample-row"></div>
+          </div>
+
+          <div id="mesh-meta" class="mesh-meta" hidden>
+            <div class="mesh-meta-item">
+              <span class="mesh-meta-label">Triangles</span>
+              <span id="meta-faces" class="mesh-meta-value">0</span>
+            </div>
+            <div class="mesh-meta-item">
+              <span class="mesh-meta-label">Size (mm)</span>
+              <span id="meta-dims" class="mesh-meta-value">0 x 0 x 0</span>
+            </div>
+            <div class="mesh-meta-item">
+              <span class="mesh-meta-label">Watertight</span>
+              <span id="meta-watertight" class="mesh-meta-value">No</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. AMS Spool Rack -->
+        <section class="card">
+          <div class="card-head">
+            <h2>2. AMS Spool Rack (4 to 16)</h2>
+            <div class="rack-size-group" role="group" aria-label="AMS Spool Count">
+              <button type="button" class="btn btn-sm rack-size-btn" data-slots="4">4</button>
+              <button type="button" class="btn btn-sm rack-size-btn" data-slots="8">8</button>
+              <button type="button" class="btn btn-sm rack-size-btn" data-slots="16">16</button>
+              <button type="button" id="btn-add-spool" class="btn btn-sm" title="Add spool slot">+</button>
+              <button type="button" id="btn-rem-spool" class="btn btn-sm" title="Remove last spool slot">-</button>
+            </div>
+          </div>
+
+          <div class="rack-preset-bar">
+            <select id="select-rack-preset" aria-label="Saved rack presets">
+              <option value="">Saved rack presets...</option>
+            </select>
+            <button type="button" id="btn-load-rack" class="btn btn-sm">Load</button>
+            <button type="button" id="btn-save-rack" class="btn btn-sm">Save</button>
+          </div>
+
+          <div id="spool-list" class="spool-list"></div>
+        </section>
+
+        <!-- 3. Auto-Paint Pipeline -->
+        <section class="card">
+          <div class="card-head">
+            <h2>3. GPU Auto-Paint</h2>
+            <span id="paint-elapsed" class="pill">Idle</span>
+          </div>
+
+          <button type="button" id="btn-auto-paint" class="btn btn-primary btn-block" disabled>
+            Auto-Paint with SAM 2.1 + SigLIP
+          </button>
+
+          <div id="progress-panel" class="progress-panel" hidden>
+            <div class="stage-chips">
+              <div class="stage-chip" data-stage="render">16 Views</div>
+              <div class="stage-chip" data-stage="sam">SAM 2.1</div>
+              <div class="stage-chip" data-stage="siglip">SigLIP</div>
+              <div class="stage-chip" data-stage="optimize">Swaps</div>
+            </div>
+            <progress id="paint-progress" max="100" value="0">0%</progress>
+            <div class="progress-status-row">
+              <span id="paint-stage-label">Queued</span>
+              <span id="paint-pct-label">0%</span>
+            </div>
+          </div>
+
+          <div id="error-banner" class="error-banner" role="alert" hidden></div>
+        </section>
+
+        <!-- 4. Purge vs Detail Optimization -->
+        <section class="card">
+          <div class="card-head">
+            <h2>4. Purge vs Detail Cleanup</h2>
+            <button type="button" id="btn-reset-raw" class="btn btn-sm" disabled title="Restore unmerged SigLIP labels">Reset Raw</button>
+          </div>
+
+          <div class="field">
+            <div class="field-row">
+              <label for="slider-purge">Purge vs Detail (Island Cleanup)</label>
+              <output id="out-purge" for="slider-purge">50%</output>
+            </div>
+            <input id="slider-purge" type="range" min="0" max="100" step="5" value="50" disabled>
+          </div>
+
+          <div class="param-grid">
+            <div class="field">
+              <label for="select-layer-height">Layer Height (mm)</label>
+              <select id="select-layer-height">
+                <option value="0.12">0.12 mm (Fine)</option>
+                <option value="0.16">0.16 mm (Optimal)</option>
+                <option value="0.20" selected>0.20 mm (Standard)</option>
+                <option value="0.24">0.24 mm (Draft)</option>
+                <option value="0.28">0.28 mm (Extra Draft)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="input-min-faces">Min Island Faces</label>
+              <input id="input-min-faces" type="number" min="0" max="500" step="2" value="12">
+            </div>
+          </div>
+        </section>
+      </aside>
+
+      <!-- 3D Viewport + HUD -->
+      <main class="viewport-panel" aria-label="Interactive 3D Painting Viewport">
+        <div id="three-stage">
+          <div id="viewport-empty" class="viewport-empty">
+            <h3>Drop a 3D model or pick a sample to begin</h3>
+            <p>Each triangle is rendered unshared so region borders stay sharp with zero vertex-color bleed.</p>
+          </div>
+
+          <div class="hud-overlay">
+            <div class="hud-toolbar">
+              <button type="button" id="btn-mode-inspect" class="btn btn-sm btn-active">Click Region</button>
+              <button type="button" id="btn-mode-brush" class="btn btn-sm">Brush Paint</button>
+              <div id="brush-bar" class="brush-bar" hidden>
+                <div id="brush-swatches" class="brush-swatches"></div>
+                <label class="sample-label" for="slider-brush-radius">Size</label>
+                <input id="slider-brush-radius" type="range" min="1" max="20" step="1" value="5" style="width: 68px;">
+              </div>
+            </div>
+
+            <div class="hud-toolbar">
+              <button type="button" id="btn-toggle-wire" class="btn btn-sm">Wireframe</button>
+              <button type="button" id="btn-toggle-turntable" class="btn btn-sm">Turntable</button>
+              <button type="button" id="btn-reset-cam" class="btn btn-sm">Reset View</button>
+            </div>
+          </div>
+
+          <div id="inspector-card" class="inspector-card" hidden>
+            <div class="inspector-head">
+              <h3 id="inspector-title">Region #0</h3>
+              <button type="button" id="btn-close-inspector" class="btn btn-sm">Close</button>
+            </div>
+            <div id="inspector-meta" class="progress-status-row"></div>
+            <div id="inspector-scores" class="score-list"></div>
+          </div>
+        </div>
+
+        <footer class="purge-hud" aria-label="AMS Swap and Purge Waste HUD">
+          <div class="purge-metrics">
+            <span id="purge-headline" class="purge-headline">
+              Swaps: 0 -> 0 <span class="purge-savings">(0% purge waste)</span>
+            </span>
+            <span class="purge-stat">Spools used: <strong id="hud-spools">0</strong></span>
+            <span class="purge-stat">Swap layers: <strong id="hud-layers">0 / 0</strong></span>
+            <span class="purge-stat">Purge saved: <strong id="hud-grams">0.0 g</strong></span>
+            <span class="purge-stat">Time saved: <strong id="hud-time">0.0 min</strong></span>
+          </div>
+          <span class="companion-tip">
+            Tip: For single-wall spiral-vase prints, post-process sliced G-code with <code>vaseweld</code>.
+          </span>
+        </footer>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

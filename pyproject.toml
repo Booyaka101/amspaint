@@ -1,0 +1,89 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "amspaint"
+version = "1.0.0"
+description = "Offline GPU multi-color 3D mesh auto-painting studio for Bambu Studio and OrcaSlicer .3mf workflows."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+authors = [
+    {name = "Booyaka101", email = "cbosch101@gmail.com"},
+]
+keywords = [
+    "3d-printing",
+    "bambustudio",
+    "orcaslicer",
+    "3mf",
+    "ams",
+    "segmentation",
+    "sam2",
+    "siglip",
+    "moderngl",
+    "mesh",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Multimedia :: Graphics :: 3D Modeling",
+]
+dependencies = [
+    "torch==2.6.0",
+    "torchvision==0.21.0",
+    "moderngl>=5.12.0",
+    "trimesh>=4.6.0",
+    "pymeshlab>=2025.7",
+    "transformers>=4.50.0",
+    "huggingface_hub>=0.26.0",
+    "safetensors>=0.4.5",
+    "sentencepiece>=0.2.0",
+    "protobuf>=5.27.0",
+    "pillow>=11.0.0",
+    "numpy>=1.26.0,<3.0.0",
+    "scipy>=1.14.0",
+    "networkx>=3.3",
+    "python-igraph>=0.11.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "python-multipart>=0.0.9",
+    "typer>=0.12.0",
+    "lxml>=5.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+vase = [
+    "vaseweld>=1.6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Booyaka101/amspaint"
+Repository = "https://github.com/Booyaka101/amspaint"
+
+[project.scripts]
+amspaint = "amspaint.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+amspaint = ["static/*", "static/vendor/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+ignore = ["B008", "BLE001", "S110"]

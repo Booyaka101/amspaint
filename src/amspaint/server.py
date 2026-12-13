@@ -1,0 +1,1263 @@
+"""FastAPI studio backend, SSE job streaming, and shared headless pipeline helpers."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+import queue
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import trimesh
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from amspaint import DEFAULT_HF_HOME, __version__, ensure_hf_home
+from amspaint.export.bambu_3mf import export_bambu_3mf
+from amspaint.export.project_io import AmspaintProject
+from amspaint.mesh.loader import MeshBundle, MeshLoadError, load_and_prepare_mesh
+from amspaint.optimize.swap_planner import OptimizationResult, SwapPlanner, SwapStats
+from amspaint.presets.spools import (
+    FILAMENT_PRESETS,
+    SpoolRack,
+    default_rack,
+    presets_by_series,
+)
+from amspaint.render.moderngl_views import ModernGLRenderer, RenderConfig, render_multiview
+from amspaint.segment.sam_lifter import (
+    DEFAULT_SAM2_MODEL_ID,
+    Sam2MeshLifter,
+    SamLifterConfig,
+    SegmentationResult,
+)
+from amspaint.segment.siglip_matcher import (
+    DEFAULT_SIGLIP_MODEL_ID,
+    MatchConfig,
+    MatchResult,
+    SiglipRegionMatcher,
+    SpoolTarget,
+)
+
+STATIC_DIR = Path(__file__).parent / "static"
+MAX_SESSIONS = 16
+MAX_JOBS = 24
+
+ProgressCallback = Callable[[str, float, str], None]
+
+
+# ---------------------------------------------------------------------------
+# Environment / Doctor / Slicer Discovery Helpers (shared with CLI)
+# ---------------------------------------------------------------------------
+
+
+def _dir_size_bytes(path: Path) -> int:
+    if not path.exists():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for item in path.rglob("*"):
+        if item.is_file():
+            try:
+                total += item.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format byte count into human-readable KB/MB/GB string."""
+    if num_bytes <= 0:
+        return "0 B"
+    units = ("B", "KB", "MB", "GB", "TB")
+    val = float(num_bytes)
+    for unit in units:
+        if val < 1024.0 or unit == units[-1]:
+            return f"{val:.2f} {unit}" if unit in ("GB", "TB") else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{num_bytes} B"
+
+
+def _hf_model_cache_status(repo_id: str, hf_home: Path) -> dict[str, Any]:
+    repo_dir_name = "models--" + repo_id.replace("/", "--")
+    hub_dir = hf_home / "hub" / repo_dir_name
+    snapshots_dir = hub_dir / "snapshots"
+    blobs_dir = hub_dir / "blobs"
+
+    cached = False
+    snapshot_path: str | None = None
+    if snapshots_dir.exists():
+        for snap in snapshots_dir.iterdir():
+            if snap.is_dir() and (snap / "config.json").exists():
+                cached = True
+                snapshot_path = str(snap)
+                break
+
+    size_bytes = _dir_size_bytes(blobs_dir) if blobs_dir.exists() else _dir_size_bytes(hub_dir)
+    if size_bytes == 0 and snapshot_path:
+        size_bytes = _dir_size_bytes(Path(snapshot_path))
+
+    return {
+        "repo_id": repo_id,
+        "cached": cached,
+        "gated": False,
+        "disk_bytes": size_bytes,
+        "disk_human": format_bytes(size_bytes),
+        "snapshot_path": snapshot_path,
+    }
+
+
+def detect_slicers() -> list[dict[str, str]]:
+    """Detect installed Bambu Studio, OrcaSlicer, PrusaSlicer, and vaseweld binaries."""
+    found: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+
+    def _add(name: str, candidate: Path | str | None) -> None:
+        if not candidate:
+            return
+        p = Path(candidate)
+        if p.exists() and p.is_file():
+            norm = str(p.resolve()).lower()
+            if norm not in seen_paths:
+                seen_paths.add(norm)
+                found.append({"name": name, "path": str(p)})
+
+    env_slicer = os.environ.get("AMSP_SLICER_PATH")
+    if env_slicer:
+        _add("Custom Slicer", env_slicer)
+
+    candidates: list[tuple[str, list[Path]]] = [
+        (
+            "Bambu Studio",
+            [
+                Path(r"C:\Program Files\Bambu Studio\bambu-studio.exe"),
+                Path(r"D:\tmp\slicers\bambu\bambu-studio.exe"),
+            ],
+        ),
+        (
+            "OrcaSlicer",
+            [
+                Path(r"C:\Program Files\OrcaSlicer\orca-slicer.exe"),
+                Path(r"D:\tmp\slicers\orca\orca-slicer.exe"),
+            ],
+        ),
+        (
+            "PrusaSlicer",
+            [
+                Path(r"C:\Program Files\Prusa3D\PrusaSlicer\prusa-slicer-console.exe"),
+                Path(r"D:\tmp\slicers\PrusaSlicer-2.9.6\prusa-slicer-console.exe"),
+                Path(r"D:\tmp\cwdtest\Programs\PrusaSlicer-2.9.9\prusa-slicer-console.exe"),
+            ],
+        ),
+    ]
+
+    for name, paths in candidates:
+        exe = shutil.which(name.lower().replace(" ", "-"))
+        if exe:
+            _add(name, exe)
+        for p in paths:
+            _add(name, p)
+
+    vaseweld_exe = shutil.which("vaseweld")
+    if vaseweld_exe:
+        _add("vaseweld", vaseweld_exe)
+    else:
+        vaseweld_repo = Path(r"D:\Repos\ideas\vaseweld\vaseweld.py")
+        if vaseweld_repo.exists():
+            _add("vaseweld (local script)", vaseweld_repo)
+
+    return found
+
+
+def inspect_environment() -> dict[str, Any]:
+    """Gather Python, CUDA, VRAM, ModernGL, HuggingFace cache, and slicer diagnostics."""
+    hf_home = ensure_hf_home()
+
+    torch_version = "not installed"
+    cuda_available = False
+    gpu_name = "none"
+    vram_total_gb = 0.0
+    vram_free_gb = 0.0
+    bf16_supported = False
+    try:
+        import torch
+
+        torch_version = torch.__version__
+        cuda_available = bool(torch.cuda.is_available())
+        if cuda_available:
+            gpu_name = torch.cuda.get_device_name(0)
+            props = torch.cuda.get_device_properties(0)
+            vram_total_gb = round(props.total_memory / (1024**3), 2)
+            try:
+                free_b, _ = torch.cuda.mem_get_info(0)
+                vram_free_gb = round(free_b / (1024**3), 2)
+            except Exception:
+                vram_free_gb = 0.0
+            bf16_supported = bool(torch.cuda.is_bf16_supported())
+    except ImportError:
+        pass
+
+    moderngl_ok = False
+    moderngl_version = "not installed"
+    opengl_renderer = ""
+    try:
+        import moderngl
+
+        moderngl_version = moderngl.__version__
+        ctx = moderngl.create_standalone_context(require=330)
+        try:
+            opengl_renderer = str(ctx.info.get("GL_RENDERER", ""))
+            moderngl_ok = True
+        finally:
+            ctx.release()
+    except Exception as exc:
+        opengl_renderer = f"error: {exc}"
+
+    sam_cache = _hf_model_cache_status(DEFAULT_SAM2_MODEL_ID, hf_home)
+    siglip_cache = _hf_model_cache_status(DEFAULT_SIGLIP_MODEL_ID, hf_home)
+    slicers = detect_slicers()
+
+    return {
+        "version": __version__,
+        "python_version": sys.version.split()[0],
+        "python_executable": sys.executable,
+        "torch_version": torch_version,
+        "cuda_available": cuda_available,
+        "gpu_name": gpu_name,
+        "vram_total_gb": vram_total_gb,
+        "vram_free_gb": vram_free_gb,
+        "bf16_supported": bf16_supported,
+        "moderngl_ok": moderngl_ok,
+        "moderngl_version": moderngl_version,
+        "opengl_renderer": opengl_renderer,
+        "hf_home": str(hf_home),
+        "default_hf_home_exists": DEFAULT_HF_HOME.exists(),
+        "models": [sam_cache, siglip_cache],
+        "slicers": slicers,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Shared Headless Paint Pipeline
+# ---------------------------------------------------------------------------
+
+
+def _decode_ref_image(ref_b64: str | None) -> Image.Image | None:
+    if not ref_b64:
+        return None
+    raw_str = ref_b64.strip()
+    if "," in raw_str and raw_str.startswith("data:"):
+        raw_str = raw_str.split(",", 1)[1]
+    try:
+        raw_bytes = base64.b64decode(raw_str)
+        with Image.open(io.BytesIO(raw_bytes)) as img:
+            return img.convert("RGB")
+    except Exception:
+        return None
+
+
+def rack_to_spool_targets(rack: SpoolRack) -> list[SpoolTarget]:
+    """Convert a ``SpoolRack`` into ``SpoolTarget`` items for SigLIP matching."""
+    targets: list[SpoolTarget] = []
+    for slot in rack.slots:
+        ref_img = _decode_ref_image(slot.reference_image_b64)
+        targets.append(
+            SpoolTarget(
+                slot=slot.slot_index,
+                name=slot.name,
+                color_hex=slot.color_hex,
+                prompt=slot.prompt,
+                material=slot.filament_type,
+                reference_image=ref_img,
+            )
+        )
+    return targets
+
+
+@dataclass(slots=True)
+class PaintPipelineResult:
+    """Complete output of running multi-view rendering, SAM 2.1, SigLIP, and swap optimization."""
+
+    bundle: MeshBundle
+    segmentation: SegmentationResult
+    match_result: MatchResult
+    full_face_regions: np.ndarray
+    raw_face_slots: np.ndarray
+    optimization: OptimizationResult
+    planner: SwapPlanner
+    elapsed_s: float
+
+
+def execute_paint_pipeline(
+    bundle: MeshBundle,
+    rack: SpoolRack,
+    *,
+    num_views: int = 16,
+    image_size: int = 1024,
+    layer_height_mm: float = 0.20,
+    min_faces: int = 12,
+    min_area_mm2: float = 4.0,
+    slider: float = 0.5,
+    flush_grams_per_swap: float = 0.45,
+    progress_cb: ProgressCallback | None = None,
+) -> PaintPipelineResult:
+    """Run ModernGL multi-view -> SAM 2.1 3D lifting -> SigLIP matching -> Swap optimization."""
+    t0 = time.perf_counter()
+
+    def _emit(stage: str, frac: float, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(stage, max(0.0, min(1.0, float(frac))), msg)
+
+    # 1. Multi-view ModernGL render
+    _emit("render", 0.02, f"Rendering {num_views} Fibonacci sphere views...")
+    render_cfg = RenderConfig(num_views=num_views, image_size=image_size)
+    views = render_multiview(
+        bundle.proxy_mesh,
+        config=render_cfg,
+        progress_cb=lambda _s, f, m: _emit("render", 0.02 + 0.18 * f, m),
+    )
+
+    # 2. SAM 2.1 segmentation & 3D lifting
+    _emit("sam", 0.20, "Running SAM 2.1 multi-view segmentation...")
+    lifter = Sam2MeshLifter()
+    try:
+        seg = lifter.segment_mesh_views(
+            bundle.proxy_mesh,
+            views,
+            config=SamLifterConfig(),
+            norm_scale=bundle.norm_scale,
+            progress_cb=lambda _s, f, m: _emit("sam", 0.20 + 0.45 * f, m),
+        )
+    finally:
+        lifter.unload()
+
+    # 3. SigLIP region-to-spool matching
+    _emit("siglip", 0.66, "Matching 3D regions to AMS spools with SigLIP...")
+    targets = rack_to_spool_targets(rack)
+    matcher = SiglipRegionMatcher()
+    try:
+        match_res = matcher.match_regions(
+            bundle.proxy_mesh,
+            views,
+            seg,
+            targets,
+            config=MatchConfig(),
+            progress_cb=lambda _s, f, m: _emit("siglip", 0.66 + 0.24 * f, m),
+        )
+    finally:
+        matcher.unload()
+
+    # 4. Project proxy labels back to full-resolution mesh if decimated
+    if bundle.is_decimated:
+        _emit("optimize", 0.91, "Projecting labels onto full-resolution mesh...")
+        full_face_regions = bundle.project_labels_to_full(seg.face_regions)
+        raw_face_slots = bundle.project_labels_to_full(match_res.face_slots)
+    else:
+        full_face_regions = seg.face_regions.copy()
+        raw_face_slots = match_res.face_slots.copy()
+
+    # 5. Swap optimization
+    _emit("optimize", 0.94, "Optimizing AMS Z-layer swaps...")
+    planner = SwapPlanner(
+        vertices=np.asarray(bundle.full_mesh.vertices, dtype=np.float64),
+        faces=np.asarray(bundle.full_mesh.faces, dtype=np.int64),
+        face_slots=raw_face_slots,
+        layer_height_mm=layer_height_mm,
+        flush_grams_per_swap=flush_grams_per_swap,
+    )
+    opt = planner.merge_small_islands(
+        min_faces=min_faces,
+        min_area_mm2=min_area_mm2,
+        target_swaps_slider=slider,
+        face_slots=raw_face_slots,
+    )
+
+    elapsed_s = time.perf_counter() - t0
+    _emit("optimize", 1.0, f"Painted in {elapsed_s:.2f}s")
+    return PaintPipelineResult(
+        bundle=bundle,
+        segmentation=seg,
+        match_result=match_res,
+        full_face_regions=full_face_regions,
+        raw_face_slots=raw_face_slots,
+        optimization=opt,
+        planner=planner,
+        elapsed_s=elapsed_s,
+    )
+
+
+def render_preview_png(
+    mesh: trimesh.Trimesh,
+    face_slots: np.ndarray,
+    rack: SpoolRack,
+    out_png: Path,
+    image_size: int = 768,
+) -> Path:
+    """Render a 3/4 shaded preview PNG of the painted mesh using ModernGL."""
+    palette = np.array([slot.rgb_f32 for slot in rack.slots], dtype=np.float32)
+    clamped = np.clip(face_slots, 0, len(palette) - 1)
+    face_colors = palette[clamped]
+
+    norm_mesh = mesh.copy()
+    verts = np.asarray(norm_mesh.vertices, dtype=np.float64)
+    center = 0.5 * (verts.min(axis=0) + verts.max(axis=0))
+    scale = max(float(np.max(verts.max(axis=0) - verts.min(axis=0))) * 0.5, 1e-8)
+    norm_mesh.vertices = (verts - center[None, :]) / scale
+
+    cfg = RenderConfig(num_views=4, image_size=image_size, background_rgb=(16, 22, 35))
+    with ModernGLRenderer(image_size=image_size) as renderer:
+        views = renderer.render_mesh_views(norm_mesh, config=cfg, face_colors=face_colors)
+
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    Image.fromarray(views[1].shaded_image).save(out_png)
+    return out_png
+
+
+# ---------------------------------------------------------------------------
+# Studio Session & Job State
+# ---------------------------------------------------------------------------
+
+
+def _build_swap_summary(
+    before_stats: SwapStats,
+    after_stats: SwapStats,
+    merged_island_count: int = 0,
+    elapsed_ms: float = 0.0,
+) -> dict[str, Any]:
+    before = before_stats.total_swaps
+    after = after_stats.total_swaps
+    saved = max(0, before - after)
+    pct = (100.0 * saved / before) if before > 0 else 0.0
+    grams_saved = max(0.0, before_stats.estimated_purge_grams - after_stats.estimated_purge_grams)
+    time_saved = max(0.0, before_stats.estimated_extra_time_s - after_stats.estimated_extra_time_s)
+    return {
+        "before_swaps": before,
+        "after_swaps": after,
+        "swaps_saved": saved,
+        "pct_saved": round(pct, 2),
+        "purge_grams_saved": round(grams_saved, 3),
+        "extra_time_saved_s": round(time_saved, 1),
+        "merged_island_count": merged_island_count,
+        "elapsed_ms": round(elapsed_ms, 2),
+        "before_stats": before_stats.to_dict(),
+        "after_stats": after_stats.to_dict(),
+    }
+
+
+@dataclass(slots=True)
+class StudioSession:
+    """In-memory interactive workbench session for one loaded 3D model."""
+
+    session_id: str
+    mesh_name: str
+    bundle: MeshBundle
+    rack: SpoolRack
+    planner: SwapPlanner
+    face_slots: np.ndarray
+    raw_face_slots: np.ndarray
+    face_regions: np.ndarray
+    has_painted: bool = False
+    layer_height_mm: float = 0.20
+    min_faces: int = 12
+    min_area_mm2: float = 4.0
+    slider: float = 0.5
+    flush_grams_per_swap: float = 0.45
+    regions: list[dict[str, Any]] = field(default_factory=list)
+    region_scores: dict[int, dict[int, float]] = field(default_factory=dict)
+    region_slots: dict[int, int] = field(default_factory=dict)
+    manual_face_overrides: dict[int, int] = field(default_factory=dict)
+    before_stats: SwapStats | None = None
+    after_stats: SwapStats | None = None
+    merged_island_count: int = 0
+    last_opt_ms: float = 0.0
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def swap_summary(self) -> dict[str, Any]:
+        after = self.after_stats or self.planner.analyze(self.face_slots)
+        before = self.before_stats or self.planner.analyze(self.raw_face_slots)
+        return _build_swap_summary(
+            before, after, self.merged_island_count, self.last_opt_ms
+        )
+
+    def to_state_dict(self) -> dict[str, Any]:
+        st = self.bundle.stats
+        return {
+            "session_id": self.session_id,
+            "mesh_name": self.mesh_name,
+            "has_painted": self.has_painted,
+            "rack": self.rack.to_dict(),
+            "mesh_stats": {
+                "source_path": st.source_path,
+                "file_format": st.file_format,
+                "raw_faces": st.raw_faces,
+                "cleaned_faces": st.cleaned_faces,
+                "proxy_faces": st.proxy_faces,
+                "is_decimated": st.is_decimated,
+                "is_watertight": st.is_watertight,
+                "extents_mm": list(st.extents_mm),
+                "surface_area_mm2": round(st.surface_area_mm2, 2),
+            },
+            "optimize_params": {
+                "layer_height_mm": self.layer_height_mm,
+                "min_faces": self.min_faces,
+                "min_area_mm2": self.min_area_mm2,
+                "slider": self.slider,
+            },
+            "swap_summary": self.swap_summary(),
+            "regions": self.regions,
+        }
+
+
+@dataclass(slots=True)
+class PaintJob:
+    """Background GPU Auto-Paint job with SSE event history."""
+
+    job_id: str
+    session_id: str
+    status: str = "queued"  # queued | running | done | error
+    stage: str = "queued"
+    progress: float = 0.0
+    message: str = "Queued"
+    elapsed_s: float = 0.0
+    error: str | None = None
+    events: list[dict[str, Any]] = field(default_factory=list)
+    subscribers: list[queue.Queue[dict[str, Any]]] = field(default_factory=list)
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+class _LRUStore:
+    def __init__(self, max_items: int) -> None:
+        self._items: OrderedDict[str, Any] = OrderedDict()
+        self._lock = threading.Lock()
+        self._max_items = max_items
+
+    def put(self, key: str, value: Any) -> None:
+        with self._lock:
+            self._items[key] = value
+            self._items.move_to_end(key)
+            while len(self._items) > self._max_items:
+                self._items.popitem(last=False)
+
+    def get(self, key: str) -> Any:
+        with self._lock:
+            item = self._items.get(key)
+            if item is not None:
+                self._items.move_to_end(key)
+            return item
+
+
+def _publish_job_event(job: PaintJob, payload: dict[str, Any]) -> None:
+    with job.lock:
+        job.status = str(payload.get("status", job.status))
+        job.stage = str(payload.get("stage", job.stage))
+        job.progress = float(payload.get("progress", job.progress))
+        job.message = str(payload.get("message", job.message))
+        if "elapsed_s" in payload:
+            job.elapsed_s = float(payload["elapsed_s"])
+        if "error" in payload:
+            job.error = payload["error"]
+        job.events.append(payload)
+        for sub in list(job.subscribers):
+            try:
+                sub.put_nowait(payload)
+            except queue.Full:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Request Schemas
+# ---------------------------------------------------------------------------
+
+
+class PaintRequest(BaseModel):
+    rack: dict[str, Any] | None = None
+    num_views: int = Field(16, ge=4, le=32)
+    layer_height_mm: float = Field(0.20, gt=0.02, le=1.0)
+    min_faces: int = Field(12, ge=0, le=5000)
+    min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
+    slider: float = Field(0.5, ge=0.0, le=1.0)
+
+
+class OptimizeRequest(BaseModel):
+    slider: float = Field(0.5, ge=0.0, le=1.0)
+    min_faces: int = Field(12, ge=0, le=5000)
+    min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
+    layer_height_mm: float = Field(0.20, gt=0.02, le=1.0)
+    flush_grams_per_swap: float = Field(0.45, ge=0.0, le=10.0)
+    reset_overrides: bool = False
+
+
+class OverrideRequest(BaseModel):
+    region_id: int | None = None
+    face_indices: list[int] | None = None
+    slot: int = Field(..., ge=0, le=15)
+
+
+# ---------------------------------------------------------------------------
+# FastAPI App Factory
+# ---------------------------------------------------------------------------
+
+
+def _find_examples_dir() -> Path:
+    repo_examples = Path(__file__).resolve().parents[2] / "examples"
+    if repo_examples.exists():
+        return repo_examples
+    cwd_examples = Path.cwd() / "examples"
+    return cwd_examples
+
+
+def _racks_store_path() -> Path:
+    env_path = os.environ.get("AMSP_RACKS_PATH")
+    if env_path:
+        return Path(env_path)
+    return Path.home() / ".amspaint" / "racks.json"
+
+
+def _create_session_from_bundle(
+    *,
+    sessions: _LRUStore,
+    bundle: MeshBundle,
+    mesh_name: str,
+    rack: SpoolRack,
+    face_slots: np.ndarray | None = None,
+    raw_face_slots: np.ndarray | None = None,
+    has_painted: bool = False,
+) -> StudioSession:
+    n_faces = len(bundle.full_mesh.faces)
+    init_slots = (
+        np.asarray(face_slots, dtype=np.int32).copy()
+        if face_slots is not None
+        else np.zeros(n_faces, dtype=np.int32)
+    )
+    init_raw = (
+        np.asarray(raw_face_slots, dtype=np.int32).copy()
+        if raw_face_slots is not None
+        else init_slots.copy()
+    )
+    planner = SwapPlanner(
+        vertices=np.asarray(bundle.full_mesh.vertices, dtype=np.float64),
+        faces=np.asarray(bundle.full_mesh.faces, dtype=np.int64),
+        face_slots=init_slots,
+    )
+    before = planner.analyze(init_raw)
+    after = planner.analyze(init_slots)
+
+    session = StudioSession(
+        session_id=uuid.uuid4().hex[:12],
+        mesh_name=mesh_name,
+        bundle=bundle,
+        rack=rack,
+        planner=planner,
+        face_slots=init_slots,
+        raw_face_slots=init_raw,
+        face_regions=np.full(n_faces, -1, dtype=np.int32),
+        has_painted=has_painted,
+        before_stats=before,
+        after_stats=after,
+    )
+    sessions.put(session.session_id, session)
+    return session
+
+
+def create_app(
+    *,
+    examples_dir: Path | None = None,
+    racks_path: Path | None = None,
+) -> FastAPI:
+    """Create and configure the AMSPaint FastAPI studio application."""
+    app = FastAPI(title="AMSPaint Studio", version=__version__)
+    sessions = _LRUStore(MAX_SESSIONS)
+    jobs = _LRUStore(MAX_JOBS)
+    resolved_examples = examples_dir or _find_examples_dir()
+    resolved_racks = racks_path or _racks_store_path()
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/", include_in_schema=False)
+    def root() -> FileResponse:
+        index_file = STATIC_DIR / "index.html"
+        if not index_file.exists():
+            raise HTTPException(status_code=404, detail="Studio UI assets not found.")
+        return FileResponse(index_file)
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        return inspect_environment()
+
+    @app.get("/api/presets")
+    def api_presets(slots: int = Query(4, ge=1, le=16)) -> dict[str, Any]:
+        by_series = {
+            series: [p.to_dict() for p in items]
+            for series, items in presets_by_series().items()
+        }
+        return {
+            "presets": [p.to_dict() for p in FILAMENT_PRESETS],
+            "by_series": by_series,
+            "default_rack": default_rack(slots).to_dict(),
+        }
+
+    @app.get("/api/samples")
+    def api_samples() -> dict[str, Any]:
+        samples: list[dict[str, Any]] = []
+        if resolved_examples.exists():
+            for p in sorted(resolved_examples.iterdir()):
+                if p.is_file() and p.suffix.lower() in {".stl", ".obj", ".3mf", ".ply"}:
+                    label = p.stem.replace("_", " ").title()
+                    samples.append(
+                        {
+                            "name": p.name,
+                            "label": label,
+                            "size_bytes": p.stat().st_size,
+                        }
+                    )
+        return {"samples": samples}
+
+    @app.post("/api/mesh/upload")
+    async def api_mesh_upload(
+        file: UploadFile = File(...),
+        rack_json: str | None = Form(None),
+    ) -> dict[str, Any]:
+        filename = file.filename or "upload.stl"
+        suffix = Path(filename).suffix.lower() or ".stl"
+        data = await file.read()
+        if not data:
+            raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+        rack = default_rack(4)
+        if rack_json:
+            try:
+                rack = SpoolRack.from_dict(json.loads(rack_json))
+            except Exception:
+                pass
+
+        with tempfile.TemporaryDirectory(prefix="amspaint_up_") as tmp:
+            tmp_path = Path(tmp) / f"mesh{suffix}"
+            tmp_path.write_bytes(data)
+            try:
+                bundle = load_and_prepare_mesh(tmp_path)
+            except MeshLoadError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        session = _create_session_from_bundle(
+            sessions=sessions,
+            bundle=bundle,
+            mesh_name=filename,
+            rack=rack,
+        )
+        return session.to_state_dict()
+
+    @app.post("/api/mesh/sample/{sample_name}")
+    def api_load_sample(
+        sample_name: str,
+        rack_body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        safe_name = Path(sample_name).name
+        sample_path = resolved_examples / safe_name
+        if not sample_path.exists():
+            raise HTTPException(status_code=404, detail=f"Sample not found: {safe_name}")
+        rack = default_rack(4)
+        if rack_body and rack_body.get("slots"):
+            try:
+                rack = SpoolRack.from_dict(rack_body)
+            except Exception:
+                pass
+        try:
+            bundle = load_and_prepare_mesh(sample_path)
+        except MeshLoadError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        session = _create_session_from_bundle(
+            sessions=sessions,
+            bundle=bundle,
+            mesh_name=safe_name,
+            rack=rack,
+        )
+        return session.to_state_dict()
+
+    def _require_session(session_id: str) -> StudioSession:
+        session = sessions.get(session_id)
+        if session is None:
+            raise HTTPException(status_code=404, detail=f"Session not found: {session_id}")
+        return session
+
+    @app.get("/api/session/{session_id}/state")
+    def api_session_state(session_id: str) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            return session.to_state_dict()
+
+    @app.get("/api/session/{session_id}/geometry")
+    def api_session_geometry(session_id: str) -> Response:
+        session = _require_session(session_id)
+        with session.lock:
+            verts = np.ascontiguousarray(session.bundle.full_mesh.vertices, dtype=np.float32)
+            faces = np.ascontiguousarray(session.bundle.full_mesh.faces, dtype=np.uint32)
+            slots = np.ascontiguousarray(session.face_slots, dtype=np.int32)
+            regions = np.ascontiguousarray(session.face_regions, dtype=np.int32)
+            header = np.array([len(verts), len(faces), 0, 0], dtype=np.int32)
+            payload = (
+                header.tobytes()
+                + verts.tobytes()
+                + faces.tobytes()
+                + slots.tobytes()
+                + regions.tobytes()
+            )
+        return Response(content=payload, media_type="application/octet-stream")
+
+    @app.get("/api/session/{session_id}/face_slots")
+    def api_session_face_slots(session_id: str) -> Response:
+        session = _require_session(session_id)
+        with session.lock:
+            slots = np.ascontiguousarray(session.face_slots, dtype=np.int32)
+            regions = np.ascontiguousarray(session.face_regions, dtype=np.int32)
+            header = np.array([len(slots), 0], dtype=np.int32)
+            payload = header.tobytes() + slots.tobytes() + regions.tobytes()
+        return Response(content=payload, media_type="application/octet-stream")
+
+    @app.post("/api/session/{session_id}/rack")
+    def api_update_rack(session_id: str, rack_body: dict[str, Any]) -> dict[str, Any]:
+        session = _require_session(session_id)
+        try:
+            rack = SpoolRack.from_dict(rack_body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
+        with session.lock:
+            session.rack = rack
+            return {"rack": rack.to_dict()}
+
+    @app.post("/api/session/{session_id}/paint")
+    def api_start_paint(session_id: str, req: PaintRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        if req.rack:
+            try:
+                session.rack = SpoolRack.from_dict(req.rack)
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
+
+        job = PaintJob(job_id=uuid.uuid4().hex[:12], session_id=session_id)
+        jobs.put(job.job_id, job)
+
+        def _worker() -> None:
+            _publish_job_event(
+                job,
+                {
+                    "status": "running",
+                    "stage": "render",
+                    "progress": 0.02,
+                    "message": "Starting GPU auto-paint pipeline...",
+                },
+            )
+            try:
+                res = execute_paint_pipeline(
+                    session.bundle,
+                    session.rack,
+                    num_views=req.num_views,
+                    layer_height_mm=req.layer_height_mm,
+                    min_faces=req.min_faces,
+                    min_area_mm2=req.min_area_mm2,
+                    slider=req.slider,
+                    flush_grams_per_swap=session.flush_grams_per_swap,
+                    progress_cb=lambda st, fr, msg: _publish_job_event(
+                        job,
+                        {
+                            "status": "running",
+                            "stage": st,
+                            "progress": round(fr, 4),
+                            "message": msg,
+                        },
+                    ),
+                )
+                with session.lock:
+                    session.planner = res.planner
+                    session.face_regions = res.full_face_regions
+                    session.raw_face_slots = res.raw_face_slots
+                    session.face_slots = res.optimization.updated_face_slots.copy()
+                    session.has_painted = True
+                    session.layer_height_mm = req.layer_height_mm
+                    session.min_faces = req.min_faces
+                    session.min_area_mm2 = req.min_area_mm2
+                    session.slider = req.slider
+                    session.manual_face_overrides.clear()
+                    session.before_stats = res.optimization.before_stats
+                    session.after_stats = res.optimization.after_stats
+                    session.merged_island_count = res.optimization.merged_island_count
+                    session.last_opt_ms = res.optimization.elapsed_ms
+                    session.region_scores = {
+                        int(rid): {int(k): round(float(v), 4) for k, v in sc.items()}
+                        for rid, sc in res.match_result.region_scores.items()
+                    }
+                    session.region_slots = {
+                        int(rid): int(s) for rid, s in res.match_result.region_slots.items()
+                    }
+                    session.regions = [
+                        {
+                            "region_id": r.region_id,
+                            "face_count": r.face_count,
+                            "area_mm2": round(r.area_mm2, 2),
+                            "assigned_slot": session.region_slots.get(r.region_id, 0),
+                            "reason": res.match_result.region_reasons.get(r.region_id, ""),
+                        }
+                        for r in res.segmentation.regions
+                    ]
+
+                _publish_job_event(
+                    job,
+                    {
+                        "status": "done",
+                        "stage": "optimize",
+                        "progress": 1.0,
+                        "message": f"Auto-paint complete in {res.elapsed_s:.2f}s",
+                        "elapsed_s": round(res.elapsed_s, 2),
+                    },
+                )
+            except Exception as exc:
+                _publish_job_event(
+                    job,
+                    {
+                        "status": "error",
+                        "stage": "error",
+                        "progress": 1.0,
+                        "message": str(exc),
+                        "error": str(exc),
+                    },
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"job_id": job.job_id, "status": "queued"}
+
+    @app.get("/api/job/{job_id}")
+    def api_job_status(job_id: str) -> dict[str, Any]:
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+        with job.lock:
+            return {
+                "job_id": job.job_id,
+                "session_id": job.session_id,
+                "status": job.status,
+                "stage": job.stage,
+                "progress": job.progress,
+                "message": job.message,
+                "elapsed_s": job.elapsed_s,
+                "error": job.error,
+            }
+
+    @app.get("/api/job/{job_id}/events")
+    def api_job_events(job_id: str) -> StreamingResponse:
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
+
+        def _gen():
+            q: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=128)
+            with job.lock:
+                backlog = list(job.events)
+                if job.status not in ("done", "error"):
+                    job.subscribers.append(q)
+            try:
+                for evt in backlog:
+                    yield f"data: {json.dumps(evt)}\n\n"
+                    if evt.get("status") in ("done", "error"):
+                        return
+                while True:
+                    try:
+                        evt = q.get(timeout=15.0)
+                        yield f"data: {json.dumps(evt)}\n\n"
+                        if evt.get("status") in ("done", "error"):
+                            return
+                    except queue.Empty:
+                        yield ": keepalive\n\n"
+            finally:
+                with job.lock:
+                    if q in job.subscribers:
+                        job.subscribers.remove(q)
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    @app.post("/api/session/{session_id}/optimize")
+    def api_optimize_session(session_id: str, req: OptimizeRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            if req.reset_overrides:
+                session.manual_face_overrides.clear()
+            session.layer_height_mm = req.layer_height_mm
+            session.min_faces = req.min_faces
+            session.min_area_mm2 = req.min_area_mm2
+            session.slider = req.slider
+            session.flush_grams_per_swap = req.flush_grams_per_swap
+            session.planner.flush_grams_per_swap = req.flush_grams_per_swap
+            session.planner.set_layer_height(req.layer_height_mm)
+
+            opt = session.planner.merge_small_islands(
+                min_faces=req.min_faces,
+                min_area_mm2=req.min_area_mm2,
+                target_swaps_slider=req.slider,
+                face_slots=session.raw_face_slots,
+            )
+            updated = opt.updated_face_slots.copy()
+            if session.manual_face_overrides:
+                for f_idx, slot_idx in session.manual_face_overrides.items():
+                    if 0 <= f_idx < len(updated):
+                        updated[f_idx] = slot_idx
+                session.after_stats = session.planner.analyze(updated)
+            else:
+                session.after_stats = opt.after_stats
+
+            session.face_slots = updated
+            session.before_stats = opt.before_stats
+            session.merged_island_count = opt.merged_island_count
+            session.last_opt_ms = opt.elapsed_ms
+            return {"swap_summary": session.swap_summary()}
+
+    @app.post("/api/session/{session_id}/override")
+    def api_override_session(session_id: str, req: OverrideRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            n_faces = len(session.face_slots)
+            if req.slot >= len(session.rack.slots):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Slot {req.slot} out of range for {len(session.rack.slots)}-spool rack.",
+                )
+
+            if req.region_id is not None:
+                mask = session.face_regions == req.region_id
+                indices = np.flatnonzero(mask)
+                session.face_slots[mask] = req.slot
+                session.region_slots[req.region_id] = req.slot
+                for f_idx in indices.tolist():
+                    session.manual_face_overrides[f_idx] = req.slot
+                for r in session.regions:
+                    if r["region_id"] == req.region_id:
+                        r["assigned_slot"] = req.slot
+                        r["reason"] = "manual override"
+            elif req.face_indices:
+                valid = [i for i in req.face_indices if 0 <= i < n_faces]
+                if valid:
+                    session.face_slots[valid] = req.slot
+                    for f_idx in valid:
+                        session.manual_face_overrides[f_idx] = req.slot
+            else:
+                raise HTTPException(status_code=400, detail="Provide region_id or face_indices.")
+
+            session.has_painted = True
+            session.after_stats = session.planner.analyze(session.face_slots)
+            return {
+                "swap_summary": session.swap_summary(),
+                "regions": session.regions,
+            }
+
+    @app.get("/api/session/{session_id}/inspect_face/{face_index}")
+    def api_inspect_face(session_id: str, face_index: int) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            n_faces = len(session.face_slots)
+            if not 0 <= face_index < n_faces:
+                raise HTTPException(status_code=404, detail=f"Face {face_index} out of range.")
+            region_id = int(session.face_regions[face_index])
+            assigned_slot = int(session.face_slots[face_index])
+            if region_id >= 0:
+                mask = session.face_regions == region_id
+                face_count = int(np.count_nonzero(mask))
+                area_mm2 = float(session.planner.tri_area[mask].sum())
+                scores = {
+                    str(k): v for k, v in session.region_scores.get(region_id, {}).items()
+                }
+            else:
+                face_count = 1
+                area_mm2 = float(session.planner.tri_area[face_index])
+                scores = {}
+            return {
+                "face_index": face_index,
+                "region_id": region_id,
+                "assigned_slot": assigned_slot,
+                "face_count": face_count,
+                "area_mm2": round(area_mm2, 3),
+                "scores": scores or None,
+            }
+
+    @app.get("/api/session/{session_id}/export.3mf")
+    def api_export_3mf(session_id: str) -> Response:
+        session = _require_session(session_id)
+        with session.lock:
+            stem = Path(session.mesh_name).stem or "model"
+            with tempfile.TemporaryDirectory(prefix="amspaint_exp_") as tmp:
+                out_path = Path(tmp) / f"{stem}_painted.3mf"
+                export_bambu_3mf(
+                    out_path,
+                    vertices=np.asarray(session.bundle.full_mesh.vertices, dtype=np.float64),
+                    faces=np.asarray(session.bundle.full_mesh.faces, dtype=np.int64),
+                    face_slots=session.face_slots,
+                    rack=session.rack,
+                    model_name=stem,
+                )
+                content = out_path.read_bytes()
+
+        return Response(
+            content=content,
+            media_type="application/vnd.ms-package.3dmanufacturing-3dmodel+xml",
+            headers={
+                "Content-Disposition": f'attachment; filename="{stem}_painted.3mf"'
+            },
+        )
+
+    @app.get("/api/session/{session_id}/project.amspaint")
+    def api_export_project(session_id: str) -> Response:
+        session = _require_session(session_id)
+        with session.lock:
+            stem = Path(session.mesh_name).stem or "model"
+            proj = AmspaintProject(
+                mesh_name=session.mesh_name,
+                rack=session.rack,
+                face_slots=session.face_slots,
+                raw_face_slots=session.raw_face_slots,
+                vertices=np.asarray(session.bundle.full_mesh.vertices, dtype=np.float32),
+                faces=np.asarray(session.bundle.full_mesh.faces, dtype=np.int32),
+                layer_height_mm=session.layer_height_mm,
+                min_faces=session.min_faces,
+                min_area_mm2=session.min_area_mm2,
+                target_swaps_slider=session.slider,
+                flush_grams_per_swap=session.flush_grams_per_swap,
+                region_metadata=session.regions,
+            )
+            payload = json.dumps(proj.to_dict(include_geometry=True), indent=2)
+        return Response(
+            content=payload,
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="{stem}.amspaint"'},
+        )
+
+    @app.post("/api/project/load")
+    async def api_load_project(file: UploadFile = File(...)) -> dict[str, Any]:
+        raw_bytes = await file.read()
+        try:
+            proj = AmspaintProject.from_dict(json.loads(raw_bytes.decode("utf-8")))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid .amspaint project: {exc}") from exc
+
+        if proj.vertices is None or proj.faces is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Project file has no embedded mesh geometry.",
+            )
+
+        full_mesh = trimesh.Trimesh(
+            vertices=np.asarray(proj.vertices, dtype=np.float64),
+            faces=np.asarray(proj.faces, dtype=np.int64),
+            process=False,
+        )
+        bounds = np.asarray(full_mesh.bounds, dtype=np.float64)
+        bmin, bmax = bounds[0], bounds[1]
+        extents = bmax - bmin
+        norm_center = 0.5 * (bmin + bmax)
+        norm_scale = float(max(np.max(extents) * 0.5, 1e-8))
+        proxy_mesh = trimesh.Trimesh(
+            vertices=(np.asarray(full_mesh.vertices, dtype=np.float64) - norm_center[None, :]) / norm_scale,
+            faces=np.asarray(full_mesh.faces, dtype=np.int64),
+            process=False,
+        )
+        from amspaint.mesh.loader import MeshStats
+
+        stats = MeshStats(
+            source_path=proj.mesh_name,
+            file_format="amspaint",
+            raw_vertices=len(full_mesh.vertices),
+            raw_faces=len(full_mesh.faces),
+            cleaned_vertices=len(full_mesh.vertices),
+            cleaned_faces=len(full_mesh.faces),
+            proxy_vertices=len(proxy_mesh.vertices),
+            proxy_faces=len(proxy_mesh.faces),
+            degenerate_faces_removed=0,
+            duplicate_faces_removed=0,
+            is_decimated=False,
+            is_watertight=bool(full_mesh.is_watertight),
+            manifold_repaired=False,
+            bounds_min=(float(bmin[0]), float(bmin[1]), float(bmin[2])),
+            bounds_max=(float(bmax[0]), float(bmax[1]), float(bmax[2])),
+            extents_mm=(float(extents[0]), float(extents[1]), float(extents[2])),
+            surface_area_mm2=float(full_mesh.area),
+        )
+        bundle = MeshBundle(
+            full_mesh=full_mesh,
+            proxy_mesh=proxy_mesh,
+            norm_center=norm_center,
+            norm_scale=norm_scale,
+            is_decimated=False,
+            stats=stats,
+        )
+
+        # Ensure face count matches loaded mesh cleanly
+        n_faces = len(bundle.full_mesh.faces)
+        slots = (
+            proj.face_slots[:n_faces]
+            if len(proj.face_slots) >= n_faces
+            else np.zeros(n_faces, dtype=np.int32)
+        )
+        raw_slots = (
+            proj.raw_face_slots[:n_faces]
+            if proj.raw_face_slots is not None and len(proj.raw_face_slots) >= n_faces
+            else slots.copy()
+        )
+        session = _create_session_from_bundle(
+            sessions=sessions,
+            bundle=bundle,
+            mesh_name=proj.mesh_name,
+            rack=proj.rack,
+            face_slots=slots,
+            raw_face_slots=raw_slots,
+            has_painted=True,
+        )
+        session.layer_height_mm = proj.layer_height_mm
+        session.min_faces = proj.min_faces
+        session.min_area_mm2 = proj.min_area_mm2
+        session.slider = proj.target_swaps_slider
+        session.regions = proj.region_metadata
+        return session.to_state_dict()
+
+    @app.get("/api/racks")
+    def api_list_racks() -> dict[str, Any]:
+        if not resolved_racks.exists():
+            return {"racks": []}
+        try:
+            data = json.loads(resolved_racks.read_text(encoding="utf-8"))
+            return {"racks": data.get("racks", [])}
+        except Exception:
+            return {"racks": []}
+
+    @app.post("/api/racks")
+    def api_save_rack(rack_body: dict[str, Any]) -> dict[str, Any]:
+        try:
+            rack = SpoolRack.from_dict(rack_body)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
+
+        existing: list[dict[str, Any]] = []
+        if resolved_racks.exists():
+            try:
+                existing = json.loads(resolved_racks.read_text(encoding="utf-8")).get("racks", [])
+            except Exception:
+                existing = []
+
+        updated = [r for r in existing if r.get("name") != rack.name]
+        updated.append(rack.to_dict())
+        resolved_racks.parent.mkdir(parents=True, exist_ok=True)
+        resolved_racks.write_text(json.dumps({"racks": updated}, indent=2), encoding="utf-8")
+        return {"saved": rack.name, "count": len(updated)}
+
+    return app
