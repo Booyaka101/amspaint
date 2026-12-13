@@ -42,7 +42,7 @@ amspaint doctor
 Observed output on this workstation:
 
 ```text
-AMSPaint: 1.0.0
+AMSPaint: 1.1.0
 Python:   3.12.10 (D:\Repos\ideas\amspaint\.venv\Scripts\python.exe)
 PyTorch:  2.6.0+cu126 | CUDA: True | GPU: NVIDIA GeForce RTX 4090 | VRAM: 22.5/23.99 GB | bf16: True
 ModernGL: 5.13.0 | Standalone Context: OK (NVIDIA GeForce RTX 4090/PCIe/SSE2)
@@ -53,7 +53,6 @@ Slicers & Companion Tools:
   [found]   Bambu Studio: D:\tmp\slicers\bambu\bambu-studio.exe
   [found]   OrcaSlicer: D:\tmp\slicers\orca\orca-slicer.exe
   [found]   PrusaSlicer: D:\tmp\slicers\PrusaSlicer-2.9.6\prusa-slicer-console.exe
-  [found]   PrusaSlicer: D:\tmp\cwdtest\Programs\PrusaSlicer-2.9.9\prusa-slicer-console.exe
   [found]   vaseweld (local script): D:\Repos\ideas\vaseweld\vaseweld.py
 ```
 
@@ -66,55 +65,30 @@ amspaint ui
 ```
 
 Studio capabilities:
-- Drag-and-drop `.stl`/`.obj`/`.3mf` upload plus one-click sample models from `examples/` (`dragon_stylized.stl`, `mech_bust.stl`, `cube_sphere.stl`)
-- 4-to-16 AMS spool rack editor with 62 bundled Bambu Lab (PLA Basic, PLA Matte, PLA Silk, PETG HF/Basic) and Generic presets, semantic prompts, reference image upload, and saved rack presets
-- One-click **Auto-Paint** with real-time SSE progress streaming
-- Non-indexed Three.js per-triangle rendering with razor-sharp region borders, click-to-inspect SigLIP scores, manual region override and brush painting, wireframe overlay, and a live **Purge vs Detail** slider
-- Direct `.3mf` export and `.amspaint` project save/reload
+- Curated CC0 1.0 printable models in `examples/` (`3dbenchy.stl`, `spot_cow.stl`, `bob_duck.stl`, `blub_goldfish.stl`, documented in `examples/ATTRIBUTION.md`) with pre-matched AMS racks, plus drag-and-drop `.stl`/`.obj`/`.3mf` loading
+- Neutral dark graphite CAD workspace with a Z-up `256 x 256 mm` Bambu textured PEI build plate, studio softbox IBL, and crease-aware smooth PLA shading
+- 4-to-16 AMS spool rack editor with 62 bundled Bambu Lab (PLA Basic, PLA Matte, PLA Silk, PETG HF/Basic) and Generic presets, target prompts, per-bay reference image upload (`+Img`), and inline named Rack Presets
+- One-click **Auto-Paint** with real-time SSE progress streaming and a live Z-layer swap density histogram
+- Interactive painting and slicing tools: **Region Select (`V`)** with 3D highlight and SigLIP score bars, **Smart Fill (`F`)** by dihedral crease angle, **Sphere Brush (`B`)** with normal-aligned 3D ring cursor, **Height Range (`H`)** with band preview, **Eyedropper (`I`)**, **25-step Undo/Redo (`Ctrl+Z` / `Ctrl+Y`)**, and a vertical Z-layer cross-section clip scrubber
+- Three viewport shading modes (`Filaments`, `AI Regions`, `Swap Heat`), live **Purge vs Detail** and **Flush / Swap** sliders, per-bay **Filament Usage** breakdown with 1-click Bay Merge, and direct `.3mf` / `.amspaint` export
 
 ## CLI Usage
 
 ### 1. Auto-paint a mesh headlessly and export `.3mf`
 
 ```powershell
-amspaint paint examples\dragon_stylized.stl `
-  --spools "#C12E1F:scales,body,tail;#F4A925:horns,belly plates,spikes;#1E1E1E:wings,eyes,claws" `
-  --out dragon_painted.3mf `
+amspaint paint examples\3dbenchy.stl `
+  --spools "#C12E1F:lower boat hull, curved ship bow;#FFFFFF:cabin walls, wheelhouse;#1E1E1E:cabin roof, round smokestack chimney;#F4EE2A:small stern crate, hawsehole ring" `
+  --out 3dbenchy_painted.3mf `
   --preview
 ```
 
-Observed output on `examples\dragon_stylized.stl` (7,728 raw / 7,360 cleaned triangles):
-
-```text
-[mesh_load] Loading dragon_stylized.stl...
-[mesh_clean] Cleaning 7,728 triangles...
-[mesh_ready] Ready: 7,360 full faces, 7,360 proxy faces.
-[render] Rendering 16 Fibonacci sphere views...
-[sam] Running SAM 2.1 multi-view segmentation...
-[siglip] Matching 3D regions to AMS spools with SigLIP...
-[optimize] Optimizing AMS Z-layer swaps...
-[optimize] Painted in 16.31s
-Summary: 377 -> 377 swaps (-0.0% purge waste) | purge saved 0.00 g | merged 1 islands | 3/3 spools active | 16.31s
-Saved 3MF: dragon_painted.3mf
-Saved Preview: dragon_painted_preview.png
-```
+Observed on `examples\3dbenchy.stl` (44,999 triangles, Z-up): Auto-Paint (`Std 16` views) assigns Bambu Red (`#C12E1F`) to the hull/bow, Matte Charcoal (`#1E1E1E`) to the cabin roof/chimney, Jade White (`#FFFFFF`) to cabin walls, and Yellow (`#F4EE2A`) to the stern deck/crate, reducing swaps from `462` to `233` (`-50%` swaps, `104.8 g` flush at `0.45 g/swap`, saving `2h 25m`).
 
 ### 2. Inspect and validate an exported `.3mf`
 
 ```powershell
-amspaint inspect-3mf dragon_painted.3mf
-```
-
-Observed output:
-
-```text
-3MF: dragon_painted.3mf | Model: dragon_stylized | App: BambuStudio-01.10.01.50 | Bambu schema: True
-Triangles: 7,360 total | 3,068 explicitly painted | Default extruder: 3
-Spools (3):
-  [A1] Red                #C12E1F  PLA       2,360 tris ( 32.1%)
-  [A2] Silk Gold          #F4A925  PLA         708 tris (  9.6%)
-  [A3] Matte Charcoal     #1E1E1E  PLA       4,292 tris ( 58.3%)
-Swap Estimate (0.20 mm): 377 swaps across 228/276 layers | ~169.65 g flush
+amspaint inspect-3mf 3dbenchy_painted.3mf
 ```
 
 ## Recommended Bambu Lab AMS Workflow (`r/BambuLab`)
@@ -130,7 +104,7 @@ Swap Estimate (0.20 mm): 377 swaps across 228/276 layers | ~169.65 g flush
 .\.venv\Scripts\python.exe -m pytest tests -v
 ```
 
-Observed on Windows 11 + RTX 4090 (`HF_HOME=D:\hf-cache`): 29 tests passed in 26.33s (including ModernGL FBO exactness, >100k-face decimation + KD-tree projection, 16-slot `.3mf` round-trip, Z-layer swap optimizer, FastAPI `TestClient` suite, PrusaSlicer CLI `--info` check, and end-to-end GPU CLI `amspaint paint`).
+Observed on Windows 11 + RTX 4090 (`HF_HOME=D:\hf-cache`): 33 tests passed in 49.38s (including ModernGL Z-up FBO exactness, >100k-face decimation + KD-tree projection, 16-slot `.3mf` round-trip, Z-layer swap optimizer, FastAPI `TestClient` suite, PrusaSlicer CLI `--info` check, and end-to-end GPU CLI `amspaint paint` on `3dbenchy.stl`).
 
 ## Limitations
 

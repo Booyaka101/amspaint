@@ -2,6 +2,18 @@
 
 All notable changes to AMSPaint are documented in this file.
 
+## [1.1.0] - 2026-12-13
+
+### Added
+- **Curated CC0 1.0 Sample Models** (`examples/`, `tests/fixtures/`): Replaced procedural test shapes with Z-up CC0 1.0 printable models (`3dbenchy.stl`, `spot_cow.stl`, `bob_duck.stl`, `blub_goldfish.stl`) plus `examples/ATTRIBUTION.md` and per-sample AMS filament racks in `SAMPLE_PRESETS`. Moved `cube_sphere.stl` into `tests/fixtures/`.
+- **Pro Desktop CAD Studio UI** (`src/amspaint/static/`): Neutral dark graphite layout featuring a 40px top bar, left vertical CAD tool dock, contextual top-center toolbar with `#quick-palette`, right-edge Z-layer clipping scrubber (`THREE.Plane`), collapsible `<details>` inspector accordions, 26px status bar, Bambu `256 x 256 mm` textured PEI build plate, procedural softbox IBL, and crease-aware smooth PLA normals.
+- **Slicer Painting & Inspection Tools** (`src/amspaint/server.py`, `src/amspaint/static/`): Added **Smart Fill (`F`)** (`/smart_fill`), **Height Range (`H`)** (`/height_range`), **Eyedropper (`I`)**, normal-aligned 3D brush cursor, 25-step Undo/Redo (`/slots`), viewport shading modes (`Filaments`, `AI Regions`, `Swap Heat`), high-contrast 3D region highlight, per-spool reference image upload (`+Img`), inline Rack Preset save/load/delete (`DELETE /api/racks/{name}`), live Z-layer swap histogram, `Flush / Swap` slider, and `Filament Usage` bars with 1-click bay merge (`/replace_slot`).
+
+### Fixed
+- **Z-Up Multi-View Orientation** (`src/amspaint/render/moderngl_views.py`): Added `up_axis="z"` default to `RenderConfig` and `fibonacci_sphere_views` with orthogonal pole fallback in `_look_at` so Z-up meshes render upright for SAM 2.1 and SigLIP.
+- **SAM 2.1 Lifting Collapse** (`src/amspaint/segment/sam_lifter.py`): Fixed inverted `st_mincut` source/sink partition selection in `_alpha_expansion_igraph`, replaced logarithmic edge weights with a bounded exponential dihedral kernel, restored `leiden_resolution=1.0`, and inverted `min_pixels` density scaling.
+- **Disconnected-Shell Island Cleanup** (`src/amspaint/optimize/swap_planner.py`): Added `cKDTree` spatial proximity fallback for multi-shell islands, convex Pass 2 aggressiveness scaling (`slider`), and `layer_swap_profile` output.
+
 ## [1.0.0] - 2026-12-13
 
 ### Added
