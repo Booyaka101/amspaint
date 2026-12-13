@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -16,10 +15,9 @@ from scipy import ndimage
 from scipy.spatial import cKDTree
 from transformers import Sam2Model, Sam2Processor
 
-from amspaint import ensure_hf_home
 from amspaint.render.moderngl_views import RenderedView
-
-ProgressCallback = Callable[[str, float, str], None]
+from amspaint.segment._model_base import BaseVisionModel, ProgressCallback
+from amspaint.segment._model_base import emit_progress as _emit
 
 DEFAULT_SAM2_MODEL_ID = "facebook/sam2.1-hiera-large"
 
@@ -71,16 +69,6 @@ class SegmentationResult:
     num_regions: int
     regions: list[RegionInfo]
     view_label_maps: list[np.ndarray]  # per-view (H, W) int32 merged 2D masks
-
-
-def _emit(
-    progress_cb: ProgressCallback | None,
-    stage: str,
-    fraction: float,
-    message: str,
-) -> None:
-    if progress_cb is not None:
-        progress_cb(stage, max(0.0, min(1.0, float(fraction))), message)
 
 
 def _sample_foreground_points(
@@ -526,8 +514,12 @@ def _alpha_expansion_igraph(
     return out
 
 
-class Sam2MeshLifter:
+class Sam2MeshLifter(BaseVisionModel):
     """Reusable GPU SAM 2.1 model wrapper for multi-view 3D mesh segmentation."""
+
+    _model_cls = Sam2Model
+    _processor_cls = Sam2Processor
+    _cuda_dtype = torch.bfloat16
 
     def __init__(
         self,
@@ -535,29 +527,7 @@ class Sam2MeshLifter:
         *,
         device: str | None = None,
     ) -> None:
-        ensure_hf_home()
-        self.model_id = model_id
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.dtype = torch.bfloat16 if self.device.startswith("cuda") else torch.float32
-        self._processor: Sam2Processor | None = None
-        self._model: Sam2Model | None = None
-
-    def _ensure_loaded(self) -> tuple[Sam2Model, Sam2Processor]:
-        if self._model is None or self._processor is None:
-            self._processor = Sam2Processor.from_pretrained(self.model_id)
-            self._model = (
-                Sam2Model.from_pretrained(self.model_id)
-                .to(self.device, dtype=self.dtype)
-                .eval()
-            )
-        return self._model, self._processor
-
-    def unload(self) -> None:
-        """Release GPU memory held by SAM 2.1."""
-        self._model = None
-        self._processor = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        super().__init__(model_id, device=device)
 
     @torch.no_grad()
     def _segment_image(

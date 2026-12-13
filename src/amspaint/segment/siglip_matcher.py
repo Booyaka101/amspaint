@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -12,11 +11,10 @@ import trimesh
 from PIL import Image
 from transformers import SiglipModel, SiglipProcessor
 
-from amspaint import ensure_hf_home
 from amspaint.render.moderngl_views import RenderedView
+from amspaint.segment._model_base import BaseVisionModel, ProgressCallback
+from amspaint.segment._model_base import emit_progress as _emit
 from amspaint.segment.sam_lifter import RegionInfo, SegmentationResult
-
-ProgressCallback = Callable[[str, float, str], None]
 
 DEFAULT_SIGLIP_MODEL_ID = "google/siglip-base-patch16-384"
 
@@ -58,16 +56,6 @@ class MatchResult:
     region_scores: dict[int, dict[int, float]]  # region_id -> {slot: confidence}
     region_reasons: dict[int, str]  # region_id -> assignment reason
     active_slots: list[int] = field(default_factory=list)
-
-
-def _emit(
-    progress_cb: ProgressCallback | None,
-    stage: str,
-    fraction: float,
-    message: str,
-) -> None:
-    if progress_cb is not None:
-        progress_cb(stage, max(0.0, min(1.0, float(fraction))), message)
 
 
 def _build_region_crop(
@@ -156,8 +144,12 @@ def _load_reference_image(ref: str | Path | Image.Image | None) -> Image.Image |
     return None
 
 
-class SiglipRegionMatcher:
+class SiglipRegionMatcher(BaseVisionModel):
     """Reusable GPU SigLIP model wrapper for matching 3D regions to AMS spools."""
+
+    _model_cls = SiglipModel
+    _processor_cls = SiglipProcessor
+    _cuda_dtype = torch.float16
 
     def __init__(
         self,
@@ -165,29 +157,7 @@ class SiglipRegionMatcher:
         *,
         device: str | None = None,
     ) -> None:
-        ensure_hf_home()
-        self.model_id = model_id
-        self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.dtype = torch.float16 if self.device.startswith("cuda") else torch.float32
-        self._processor: SiglipProcessor | None = None
-        self._model: SiglipModel | None = None
-
-    def _ensure_loaded(self) -> tuple[SiglipModel, SiglipProcessor]:
-        if self._model is None or self._processor is None:
-            self._processor = SiglipProcessor.from_pretrained(self.model_id)
-            self._model = (
-                SiglipModel.from_pretrained(self.model_id)
-                .to(self.device, dtype=self.dtype)
-                .eval()
-            )
-        return self._model, self._processor
-
-    def unload(self) -> None:
-        """Release GPU memory held by SigLIP."""
-        self._model = None
-        self._processor = None
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        super().__init__(model_id, device=device)
 
     @torch.no_grad()
     def match_regions(
