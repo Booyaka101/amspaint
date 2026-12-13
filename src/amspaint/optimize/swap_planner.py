@@ -10,6 +10,25 @@ from typing import Any
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+
+
+def _downsample_layer_profile(active_spools_per_layer: np.ndarray, max_bins: int = 160) -> list[int]:
+    """Compress per-layer active spool counts into at most ``max_bins`` max-pooled bars."""
+    n = int(active_spools_per_layer.size)
+    if n == 0:
+        return []
+    if n <= max_bins:
+        return active_spools_per_layer.astype(int).tolist()
+    edges = np.linspace(0, n, max_bins + 1, dtype=np.int64)
+    profile: list[int] = []
+    for i in range(max_bins):
+        s = int(edges[i])
+        e = int(edges[i + 1])
+        if e <= s:
+            e = min(n, s + 1)
+        profile.append(int(active_spools_per_layer[s:e].max()))
+    return profile
 
 
 @dataclass(slots=True)
@@ -38,6 +57,7 @@ class SwapStats:
             "estimated_extra_time_s": round(self.estimated_extra_time_s, 1),
             "flush_grams_per_swap": self.flush_grams_per_swap,
             "swap_seconds": self.swap_seconds,
+            "layer_swap_profile": _downsample_layer_profile(self.active_spools_per_layer),
         }
 
 
@@ -317,6 +337,7 @@ class SwapPlanner:
     def _precompute_geometry(self) -> None:
         if self.n_faces == 0:
             self.tri_area = np.empty(0, dtype=np.float64)
+            self.tri_centroids = np.empty((0, 3), dtype=np.float64)
             self.tri_occlusion = np.empty(0, dtype=np.float64)
             self.tri_z_min = np.empty(0, dtype=np.float64)
             self.tri_z_max = np.empty(0, dtype=np.float64)
@@ -333,6 +354,7 @@ class SwapPlanner:
         v0 = self.vertices[self.faces[:, 0]]
         v1 = self.vertices[self.faces[:, 1]]
         v2 = self.vertices[self.faces[:, 2]]
+        self.tri_centroids = (v0 + v1 + v2) / 3.0
         cross = np.cross(v1 - v0, v2 - v0)
         norm_len = np.linalg.norm(cross, axis=1)
         self.tri_area = 0.5 * norm_len
@@ -617,6 +639,45 @@ class SwapPlanner:
                 elapsed_ms=elapsed,
             )
 
+        # Connect isolated multi-shell islands to nearest different-slot island via spatial fallback.
+        isolated = [r for r in range(n_islands) if not rag_adj[r] and island_slot[r] >= 0]
+        if isolated:
+            weighted_c = np.zeros((n_islands, 3), dtype=np.float64)
+            for dim in range(3):
+                weighted_c[:, dim] = np.bincount(
+                    island_ids,
+                    weights=self.tri_area * self.tri_centroids[:, dim],
+                    minlength=n_islands,
+                )
+            island_centroids = weighted_c / np.maximum(island_area[:, None], 1e-12)
+            tree = cKDTree(island_centroids)
+            k_probe = min(n_islands, 24)
+            dists_all, idxs_all = tree.query(island_centroids[isolated], k=k_probe)
+            for row_idx, r in enumerate(isolated):
+                cur_s = int(island_slot[r])
+                d_row = np.atleast_1d(dists_all[row_idx])
+                i_row = np.atleast_1d(idxs_all[row_idx])
+                chosen_nb: int | None = None
+                chosen_dist = 1.0
+                for dist_val, cand_nb in zip(d_row, i_row):
+                    nb_int = int(cand_nb)
+                    if nb_int != r and island_slot[nb_int] >= 0 and island_slot[nb_int] != cur_s:
+                        chosen_nb = nb_int
+                        chosen_dist = float(dist_val)
+                        break
+                if chosen_nb is None:
+                    diff_mask = (island_slot >= 0) & (island_slot != cur_s)
+                    if np.any(diff_mask):
+                        cand_ids = np.flatnonzero(diff_mask)
+                        d_vec = np.linalg.norm(island_centroids[cand_ids] - island_centroids[r], axis=1)
+                        best_pos = int(np.argmin(d_vec))
+                        chosen_nb = int(cand_ids[best_pos])
+                        chosen_dist = float(d_vec[best_pos])
+                if chosen_nb is not None:
+                    w = 1e-3 / max(chosen_dist, 1e-3)
+                    rag_adj[r][chosen_nb] = w
+                    rag_adj[chosen_nb][r] = w
+
         root_slot = island_slot.tolist()
         root_faces = island_faces.tolist()
         root_area = island_area.tolist()
@@ -624,6 +685,7 @@ class SwapPlanner:
         root_l0 = island_l0.tolist()
         root_l1 = island_l1.tolist()
         alive = [True] * n_islands
+        alive_count = n_islands
         parent = list(range(n_islands))
 
         def find_root(x: int) -> int:
@@ -662,7 +724,9 @@ class SwapPlanner:
             return best_slot, best_nb_per_slot[best_slot][1]
 
         def contract(r: int, target: int) -> None:
+            nonlocal alive_count
             alive[r] = False
+            alive_count -= 1
             parent[r] = target
             total_a = root_area[target] + root_area[r]
             if total_a > 1e-12:
@@ -691,11 +755,14 @@ class SwapPlanner:
         eff_min_area = float(min_area_mm2) * (1.0 + 1.5 * slider)
         hidden_face_cap = max(eff_min_faces * 2, round(20 + 60 * slider))
         hidden_area_cap = max(eff_min_area * 2.5, 8.0 + 32.0 * slider)
-        major_area_floor = max(eff_min_area, 0.05 * self.total_area_mm2)
-        major_face_floor = max(eff_min_faces, 200, int(0.03 * self.n_faces))
+        # Keep semantic regions intact up to mid-slider, ramping area consolidation above 0.35.
+        aggr = (max(0.0, (slider - 0.35) / 0.65)) ** 1.6
+        major_area_floor = max(eff_min_area, (0.03 + 0.18 * aggr) * self.total_area_mm2)
+        major_face_floor = max(eff_min_faces, 200, int((0.02 + 0.20 * aggr) * self.n_faces))
+        max_merge_area = (0.045 + 0.32 * aggr) * self.total_area_mm2
 
         def is_threshold_candidate(r: int) -> bool:
-            if not alive[r] or root_slot[r] < 0 or not rag_adj[r]:
+            if alive_count <= 1 or not alive[r] or root_slot[r] < 0 or not rag_adj[r]:
                 return False
             f = root_faces[r]
             a = root_area[r]
@@ -711,7 +778,7 @@ class SwapPlanner:
                 heapq.heappush(heap, (root_area[idx], root_faces[idx], idx))
 
         # Pass 1: deterministic smallest-first cleanup of noisy/tiny/hidden islands.
-        while heap:
+        while heap and alive_count > 1:
             _, _, r = heapq.heappop(heap)
             if not is_threshold_candidate(r):
                 continue
@@ -723,8 +790,8 @@ class SwapPlanner:
             merged_count += 1
 
         # Pass 2: purge-driven cleanup when target_swaps_slider > 0.
-        if slider > 0.0 and before_stats.total_swaps > 0:
-            max_reduction_frac = 0.75 * slider
+        if slider > 0.0 and before_stats.total_swaps > 0 and alive_count > 1:
+            max_reduction_frac = 0.85 * slider
             target_swaps = round(before_stats.total_swaps * (1.0 - max_reduction_frac))
 
             def current_face_slots() -> np.ndarray:
@@ -745,7 +812,7 @@ class SwapPlanner:
                         continue
                     if root_area[idx] >= major_area_floor and root_faces[idx] >= major_face_floor:
                         continue
-                    if root_area[idx] >= 0.12 * self.total_area_mm2:
+                    if root_area[idx] >= max_merge_area:
                         continue
                     layer_span = max(1, root_l1[idx] - root_l0[idx] + 1)
                     vis_weight = max(0.15, 1.0 - 0.75 * root_occ[idx])
@@ -754,16 +821,19 @@ class SwapPlanner:
 
                 candidates.sort(key=lambda item: (item[0], root_faces[item[1]], item[1]))
                 batch_size = max(1, len(candidates) // 16)
-                pending_snapshot = (list(parent), list(alive), list(root_faces), list(root_area), list(root_occ), list(root_l0), list(root_l1))
+                pending_snapshot = (list(parent), list(alive), alive_count, list(root_faces), list(root_area), list(root_occ), list(root_l0), list(root_l1))
                 batch_merges = 0
 
                 for pos, (_, cand) in enumerate(candidates):
-                    if cur_swaps <= target_swaps:
+                    if cur_swaps <= target_swaps or alive_count <= 1:
                         break
                     r = find_root(cand)
                     if not alive[r]:
                         continue
-                    if root_area[r] >= major_area_floor and root_faces[r] >= major_face_floor:
+                    if (
+                        (root_area[r] >= major_area_floor and root_faces[r] >= major_face_floor)
+                        or root_area[r] >= max_merge_area
+                    ):
                         continue
                     choice = pick_dominant_target(r)
                     if choice is None:
@@ -782,6 +852,7 @@ class SwapPlanner:
                             pending_snapshot = (
                                 list(parent),
                                 list(alive),
+                                alive_count,
                                 list(root_faces),
                                 list(root_area),
                                 list(root_occ),
@@ -793,6 +864,7 @@ class SwapPlanner:
                             (
                                 parent,
                                 alive,
+                                alive_count,
                                 root_faces,
                                 root_area,
                                 root_occ,

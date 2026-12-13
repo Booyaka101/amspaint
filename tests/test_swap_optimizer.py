@@ -105,3 +105,37 @@ def test_swap_planner_100k_faces_performance() -> None:
     )
     assert result.after_swaps < result.before_swaps
     assert result.elapsed_ms < 2000.0
+    profile = result.after_stats.to_dict()["layer_swap_profile"]
+    assert 0 < len(profile) <= 160
+
+
+def test_disconnected_multi_shell_merging_and_progressive_slider() -> None:
+    # Build a major column (slot 0) surrounded by 10 small disconnected spheres/boxes (slots 1..3)
+    body = trimesh.creation.box(extents=(24.0, 24.0, 30.0))
+    body.apply_translation((0.0, 0.0, 15.0))
+    parts = [body]
+    part_slots = [0]
+
+    for i in range(10):
+        tiny = trimesh.creation.icosphere(subdivisions=1, radius=1.8)
+        z_c = 2.0 + i * 2.7
+        tiny.apply_translation((15.0 + (i % 3) * 0.5, 0.0, z_c))
+        parts.append(tiny)
+        part_slots.append(1 + (i % 3))
+
+    mesh = trimesh.util.concatenate(parts)
+    face_slots = np.concatenate(
+        [np.full(len(p.faces), s, dtype=np.int32) for p, s in zip(parts, part_slots)]
+    )
+
+    planner = SwapPlanner(mesh.vertices, mesh.faces, face_slots, layer_height_mm=0.20)
+    res_zero = planner.merge_small_islands(min_faces=0, min_area_mm2=0.0, target_swaps_slider=0.0)
+    res_mid = planner.merge_small_islands(min_faces=25, min_area_mm2=60.0, target_swaps_slider=0.5)
+    res_high = planner.merge_small_islands(min_faces=25, min_area_mm2=60.0, target_swaps_slider=1.0)
+
+    assert res_zero.after_swaps == res_zero.before_swaps
+    assert res_zero.merged_island_count == 0
+    assert res_mid.merged_island_count > 0
+    assert res_mid.after_swaps < res_zero.before_swaps
+    assert res_high.after_swaps <= res_mid.after_swaps
+    assert len(res_high.after_stats.to_dict()["layer_swap_profile"]) <= 160

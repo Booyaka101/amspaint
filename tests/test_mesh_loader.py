@@ -11,18 +11,21 @@ import trimesh
 from amspaint.mesh.loader import MeshLoadError, load_and_prepare_mesh, project_face_labels
 
 EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 @pytest.mark.parametrize(
-    ("filename", "min_faces"),
+    ("base_dir", "filename", "min_faces"),
     [
-        ("cube_sphere.stl", 5000),
-        ("mech_bust.stl", 5000),
-        ("dragon_stylized.stl", 5000),
+        (FIXTURES_DIR, "cube_sphere.stl", 5000),
+        (EXAMPLES_DIR, "3dbenchy.stl", 20000),
+        (EXAMPLES_DIR, "spot_cow.stl", 15000),
+        (EXAMPLES_DIR, "bob_duck.stl", 20000),
+        (EXAMPLES_DIR, "blub_goldfish.stl", 20000),
     ],
 )
-def test_load_example_stl_fixtures(filename: str, min_faces: int) -> None:
-    path = EXAMPLES_DIR / filename
+def test_load_example_stl_fixtures(base_dir: Path, filename: str, min_faces: int) -> None:
+    path = base_dir / filename
     assert path.exists(), f"Missing example fixture: {path}"
     bundle = load_and_prepare_mesh(path)
     assert bundle.stats.cleaned_faces >= min_faces

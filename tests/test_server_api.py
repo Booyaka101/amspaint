@@ -104,7 +104,10 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
 
     samples = client.get("/api/samples").json()["samples"]
     sample_names = {s["name"] for s in samples}
-    assert {"cube_sphere.stl", "mech_bust.stl", "dragon_stylized.stl"}.issubset(sample_names)
+    assert {"3dbenchy.stl", "spot_cow.stl", "bob_duck.stl", "blub_goldfish.stl"}.issubset(sample_names)
+    benchy_meta = next(s for s in samples if s["name"] == "3dbenchy.stl")
+    assert benchy_meta["license"] == "CC0 1.0"
+    assert len(benchy_meta["recommended_rack"]["slots"]) == 4
 
     # 2. Upload a custom STL
     box = trimesh.creation.box(extents=(12.0, 12.0, 12.0))
@@ -116,13 +119,14 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
     assert up_res.status_code == 200
     assert up_res.json()["mesh_name"] == "unit_box.stl"
 
-    # 3. Load sample mesh
-    sample_res = client.post("/api/mesh/sample/cube_sphere.stl")
+    # 3. Load sample mesh (uses recommended 4-spool rack by default)
+    sample_res = client.post("/api/mesh/sample/3dbenchy.stl")
     assert sample_res.status_code == 200
     state = sample_res.json()
     sid = state["session_id"]
     n_faces = state["mesh_stats"]["cleaned_faces"]
-    assert n_faces > 5000
+    assert n_faces >= 20000
+    assert state["rack"]["name"] == "3DBenchy AMS"
 
     # Binary geometry stream
     geom_resp = client.get(f"/api/session/{sid}/geometry")
@@ -178,6 +182,56 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
     assert regions[1]["assigned_slot"] == 3
     assert regions[1]["reason"] == "manual override"
 
+    # 6b. Smart Fill (crease angle flood fill) + Height Range + binary Undo/Redo (/slots)
+    pre_snapshot = client.get(f"/api/session/{sid}/face_slots").content[8 : 8 + n_faces * 4]
+    sf_res = client.post(
+        f"/api/session/{sid}/smart_fill",
+        json={"face_index": 0, "slot": 2, "crease_angle_deg": 35.0, "same_color_only": False},
+    )
+    assert sf_res.status_code == 200
+    assert sf_res.json()["painted_count"] >= 1
+    assert "layer_swap_profile" in sf_res.json()["swap_summary"]["after_stats"]
+
+    hr_res = client.post(
+        f"/api/session/{sid}/height_range",
+        json={"z_min_mm": 0.0, "z_max_mm": 4.0, "slot": 1},
+    )
+    assert hr_res.status_code == 200
+    assert hr_res.json()["painted_count"] >= 1
+
+    restore_res = client.post(
+        f"/api/session/{sid}/slots",
+        content=pre_snapshot,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert restore_res.status_code == 200
+    post_restore = client.get(f"/api/session/{sid}/face_slots").content[8 : 8 + n_faces * 4]
+    assert post_restore == pre_snapshot
+
+    # Re-apply slot 3 override so export check sees slot 3
+    client.post(f"/api/session/{sid}/override", json={"region_id": 1, "slot": 3})
+
+    # 6c. Spool usage breakdown, replace_slot merge, and custom flush grams
+    opt_flush = client.post(
+        f"/api/session/{sid}/optimize",
+        json={"min_faces": 12, "min_area_mm2": 4.0, "slider": 0.5, "flush_grams_per_swap": 0.90},
+    ).json()["swap_summary"]
+    assert "spool_usage" in opt_flush
+    assert len(opt_flush["spool_usage"]) == 4
+    assert opt_flush["after_stats"]["flush_grams_per_swap"] == 0.90
+
+    rep_res = client.post(
+        f"/api/session/{sid}/replace_slot",
+        json={"from_slot": 3, "to_slot": 2},
+    )
+    assert rep_res.status_code == 200
+    assert rep_res.json()["replaced_count"] >= 1
+    usage_after = {u["slot_index"]: u["face_count"] for u in rep_res.json()["swap_summary"]["spool_usage"]}
+    assert usage_after[3] == 0
+
+    # Restore slot 3 override for export roundtrip check below
+    client.post(f"/api/session/{sid}/override", json={"region_id": 1, "slot": 3})
+
     # 7. Export .3mf and verify round-trip
     dl_3mf = client.get(f"/api/session/{sid}/export.3mf")
     assert dl_3mf.status_code == 200
@@ -193,15 +247,18 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
     assert proj_resp.status_code == 200
     reload_resp = client.post(
         "/api/project/load",
-        files={"file": ("cube_sphere.amspaint", proj_resp.content, "application/json")},
+        files={"file": ("3dbenchy.amspaint", proj_resp.content, "application/json")},
     )
     assert reload_resp.status_code == 200
     assert reload_resp.json()["has_painted"] is True
 
-    # 9. Rack presets save & list
+    # 9. Rack presets save, list, and delete
     custom_rack = default_rack(4, name="Dragon AMS").to_dict()
     save_rack = client.post("/api/racks", json=custom_rack)
     assert save_rack.status_code == 200
     assert save_rack.json()["saved"] == "Dragon AMS"
     listed = client.get("/api/racks").json()["racks"]
     assert any(r["name"] == "Dragon AMS" for r in listed)
+    del_rack = client.delete("/api/racks/Dragon%20AMS")
+    assert del_rack.status_code == 200
+    assert not any(r["name"] == "Dragon AMS" for r in client.get("/api/racks").json()["racks"])

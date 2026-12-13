@@ -37,9 +37,9 @@ class MatchConfig:
 
     model_id: str = DEFAULT_SIGLIP_MODEL_ID
     top_k_views: int = 3
-    crop_padding_ratio: float = 0.28
+    crop_padding_ratio: float = 0.42
     min_crop_size: int = 64
-    context_dim_alpha: float = 0.55
+    context_dim_alpha: float = 0.62
     min_confidence: float = 1e-5
     min_margin_ratio: float = 1.05
     ref_image_weight: float = 0.45

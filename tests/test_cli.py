@@ -47,19 +47,19 @@ def test_cli_inspect_3mf(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA RTX 4090 GPU required for E2E paint test")
-def test_cli_real_gpu_paint_dragon_end_to_end(tmp_path: Path) -> None:
+def test_cli_real_gpu_paint_3dbenchy_end_to_end(tmp_path: Path) -> None:
     os.environ.setdefault("HF_HOME", r"D:\hf-cache")
-    dragon_stl = EXAMPLES_DIR / "dragon_stylized.stl"
-    out_3mf = tmp_path / "dragon_painted.3mf"
+    benchy_stl = EXAMPLES_DIR / "3dbenchy.stl"
+    out_3mf = tmp_path / "3dbenchy_painted.3mf"
 
     t0 = time.perf_counter()
     res = runner.invoke(
         app,
         [
             "paint",
-            str(dragon_stl),
+            str(benchy_stl),
             "--spools",
-            "#C12E1F:scales,body,tail;#F4A925:horns,belly plates,spikes;#1E1E1E:wings,eyes,claws",
+            "#C12E1F:hull and lower boat body;#FFFFFF:cabin walls deck and portholes;#1E1E1E:roof chimney wheelhouse and frame;#F4A925:bow trim box and accents",
             "--out",
             str(out_3mf),
             "--layer-height",
@@ -76,20 +76,20 @@ def test_cli_real_gpu_paint_dragon_end_to_end(tmp_path: Path) -> None:
     elapsed = time.perf_counter() - t0
     assert res.exit_code == 0, res.stdout + "\n" + res.stderr
     assert out_3mf.exists()
-    assert out_3mf.with_name("dragon_painted_preview.png").exists()
+    assert out_3mf.with_name("3dbenchy_painted_preview.png").exists()
     assert "Summary:" in res.stdout
     assert elapsed < 90.0
 
     # Verify exported .3mf round-trip and distinct spools assigned
     from amspaint.mesh.loader import load_and_prepare_mesh
 
-    expected_faces = load_and_prepare_mesh(dragon_stl).stats.cleaned_faces
+    expected_faces = load_and_prepare_mesh(benchy_stl).stats.cleaned_faces
     parsed = read_bambu_3mf(out_3mf, strict=True)
     assert parsed.is_bambu_3mf
     assert len(parsed.faces) == expected_faces
-    assert len(parsed.faces) >= 7000
+    assert len(parsed.faces) >= 20000
     used_slots = set(parsed.face_slots.tolist())
-    assert len(used_slots) >= 2, f"Expected >=2 distinct spools on dragon, got {used_slots}"
+    assert len(used_slots) >= 2, f"Expected >=2 distinct spools on 3dbenchy, got {used_slots}"
 
     # Verify inspect-3mf succeeds on the real GPU-painted output
     insp = runner.invoke(app, ["inspect-3mf", str(out_3mf)])

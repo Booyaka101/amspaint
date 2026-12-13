@@ -20,7 +20,7 @@ from amspaint.segment.siglip_matcher import (
     _geometric_partition_assignment,
 )
 
-EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 
 
 def test_geometric_partition_fallback_without_prompts() -> None:
@@ -89,7 +89,7 @@ def test_single_prompt_and_multi_prompt_fallback_assignment() -> None:
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for SigLIP test")
 def test_siglip_gpu_matching_on_cube_sphere() -> None:
-    bundle = load_and_prepare_mesh(EXAMPLES_DIR / "cube_sphere.stl")
+    bundle = load_and_prepare_mesh(FIXTURES_DIR / "cube_sphere.stl")
     mesh = bundle.proxy_mesh
     views = render_multiview(mesh, config=RenderConfig(num_views=6, image_size=384))
 

@@ -43,7 +43,8 @@ class SamLifterConfig:
     connections_min_ratio: float = 0.075
     min_component_ratio: float = 0.015
     fill_iterations: int = 64
-    smoothness_lambda: float = 6.0
+    smoothness_lambda: float = 2.0
+    leiden_resolution: float = 1.0
     repartition_sweeps: int = 1
     device: str | None = None
 
@@ -190,11 +191,14 @@ def _lift_labels_from_views(
     config: SamLifterConfig,
 ) -> np.ndarray:
     """Lift per-view 2D labels to 3D faces via SAMesh mutual best-buddy Leiden clustering."""
-    min_pixels = (
-        config.face_vote_min_pixels
-        if config.face_vote_min_pixels is not None
-        else min(16, max(3, num_faces // 1500))
-    )
+    if config.face_vote_min_pixels is not None:
+        min_pixels = config.face_vote_min_pixels
+    elif num_faces >= 25_000:
+        min_pixels = 1
+    elif num_faces >= 10_000:
+        min_pixels = 2
+    else:
+        min_pixels = 3
     overlap_thresh = (
         config.cross_view_overlap_threshold
         if config.cross_view_overlap_threshold is not None
@@ -230,7 +234,7 @@ def _lift_labels_from_views(
 
         keys = lbls * num_faces + fids
         uniq_keys, counts = np.unique(keys, return_counts=True)
-        keep = counts > min_pixels
+        keep = counts >= min_pixels
         if not np.any(keep):
             # Fallback without min_pixels if mesh has tiny faces
             keep = counts >= 1
@@ -310,7 +314,10 @@ def _lift_labels_from_views(
 
         if edges:
             g = ig.Graph(n=total_labels, edges=edges, directed=False)
-            partition = g.community_leiden(objective_function="modularity", resolution=0.0)
+            partition = g.community_leiden(
+                objective_function="modularity",
+                resolution=float(config.leiden_resolution),
+            )
             remap = np.arange(total_labels, dtype=np.int32)
             for comm in partition:
                 if len(comm) > 1:
@@ -411,7 +418,7 @@ def _refine_and_smooth_regions(
         angles = np.asarray(mesh.face_adjacency_angles, dtype=np.float64)
         smooth_caps = np.maximum(
             1e-4,
-            -float(config.smoothness_lambda) * np.log(np.clip(angles / np.pi, 0.0, 1.0) + 1e-20),
+            float(config.smoothness_lambda) * np.exp(-angles / 0.25),
         )
         labels = _alpha_expansion_igraph(
             num_faces=num_faces,
@@ -501,10 +508,11 @@ def _alpha_expansion_igraph(
 
             g = ig.Graph(n=num_faces + 2, edges=list(zip(edges_u.tolist(), edges_v.tolist())), directed=False)
             cut = g.st_mincut(source_node, sink_node, capacity=caps.tolist())
-            # Nodes in sink partition (partition[1]) switch to alpha
-            sink_side = np.array([n for n in cut.partition[1] if n < num_faces], dtype=np.int64)
-            if len(sink_side) > 0:
-                newly_flipped = sink_side[~is_alpha[sink_side]]
+            # Nodes remaining on the source_node side join alpha (their sink edge was cut).
+            alpha_part = cut.partition[0] if source_node in cut.partition[0] else cut.partition[1]
+            alpha_side = np.array([n for n in alpha_part if n < num_faces], dtype=np.int64)
+            if len(alpha_side) > 0:
+                newly_flipped = alpha_side[~is_alpha[alpha_side]]
                 if len(newly_flipped) > 0:
                     out[newly_flipped] = alpha
                     changed = True
