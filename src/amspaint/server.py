@@ -360,46 +360,74 @@ def resolve_paint_mode(
     return "ai"
 
 
-def _rebuild_bundle_with_mesh(bundle: MeshBundle, new_mesh: trimesh.Trimesh) -> MeshBundle:
-    """Create an updated MeshBundle after adaptive edge subdivision."""
-    bounds = np.asarray(new_mesh.bounds, dtype=np.float64)
+def _build_bundle_from_trimesh(
+    full_mesh: trimesh.Trimesh,
+    *,
+    source_path: str,
+    file_format: str,
+    raw_vertices: int | None = None,
+    raw_faces: int | None = None,
+    degenerate_faces_removed: int = 0,
+    duplicate_faces_removed: int = 0,
+    manifold_repaired: bool = False,
+    color_source: Any | None = None,
+) -> MeshBundle:
+    """Build a normalized ``MeshBundle`` and ``MeshStats`` from an in-memory ``Trimesh``."""
+    from amspaint.mesh.loader import MeshColorSource
+
+    bounds = np.asarray(full_mesh.bounds, dtype=np.float64)
     bmin, bmax = bounds[0], bounds[1]
     extents = bmax - bmin
     norm_center = 0.5 * (bmin + bmax)
     norm_scale = float(max(np.max(extents) * 0.5, 1e-8))
-    norm_verts = (np.asarray(new_mesh.vertices, dtype=np.float64) - norm_center[None, :]) / norm_scale
+    norm_verts = (np.asarray(full_mesh.vertices, dtype=np.float64) - norm_center[None, :]) / norm_scale
     proxy = trimesh.Trimesh(
         vertices=norm_verts,
-        faces=np.asarray(new_mesh.faces, dtype=np.int64),
+        faces=np.asarray(full_mesh.faces, dtype=np.int64),
         process=False,
     )
-    st = bundle.stats
-    new_stats = MeshStats(
-        source_path=st.source_path,
-        file_format=st.file_format,
-        raw_vertices=st.raw_vertices,
-        raw_faces=st.raw_faces,
-        cleaned_vertices=len(new_mesh.vertices),
-        cleaned_faces=len(new_mesh.faces),
+    stats = MeshStats(
+        source_path=source_path,
+        file_format=file_format,
+        raw_vertices=len(full_mesh.vertices) if raw_vertices is None else raw_vertices,
+        raw_faces=len(full_mesh.faces) if raw_faces is None else raw_faces,
+        cleaned_vertices=len(full_mesh.vertices),
+        cleaned_faces=len(full_mesh.faces),
         proxy_vertices=len(proxy.vertices),
         proxy_faces=len(proxy.faces),
-        degenerate_faces_removed=st.degenerate_faces_removed,
-        duplicate_faces_removed=st.duplicate_faces_removed,
+        degenerate_faces_removed=degenerate_faces_removed,
+        duplicate_faces_removed=duplicate_faces_removed,
         is_decimated=False,
-        is_watertight=bool(new_mesh.is_watertight),
-        manifold_repaired=st.manifold_repaired,
+        is_watertight=bool(full_mesh.is_watertight),
+        manifold_repaired=manifold_repaired,
         bounds_min=(float(bmin[0]), float(bmin[1]), float(bmin[2])),
         bounds_max=(float(bmax[0]), float(bmax[1]), float(bmax[2])),
         extents_mm=(float(extents[0]), float(extents[1]), float(extents[2])),
-        surface_area_mm2=float(new_mesh.area),
+        surface_area_mm2=float(full_mesh.area),
     )
     return MeshBundle(
-        full_mesh=new_mesh,
+        full_mesh=full_mesh,
         proxy_mesh=proxy,
         norm_center=norm_center,
         norm_scale=norm_scale,
         is_decimated=False,
-        stats=new_stats,
+        stats=stats,
+        color_source=color_source if color_source is not None else MeshColorSource(),
+    )
+
+
+def _rebuild_bundle_with_mesh(bundle: MeshBundle, new_mesh: trimesh.Trimesh) -> MeshBundle:
+    """Create an updated MeshBundle after adaptive edge subdivision."""
+    st = bundle.stats
+    return _build_bundle_from_trimesh(
+        new_mesh,
+        source_path=st.source_path,
+        file_format=st.file_format,
+        raw_vertices=st.raw_vertices,
+        raw_faces=st.raw_faces,
+        degenerate_faces_removed=st.degenerate_faces_removed,
+        duplicate_faces_removed=st.duplicate_faces_removed,
+        manifold_repaired=st.manifold_repaired,
         color_source=bundle.color_source,
     )
 
@@ -1377,7 +1405,7 @@ def create_app(
                             "assigned_slot": session.region_slots.get(r.region_id, 0),
                             "reason": res.match_result.region_reasons.get(r.region_id, ""),
                         }
-                        for r in res.segmentation.regions
+                        for r in res.segmentation.regions[:256]
                     ]
 
                 done_msg = (
@@ -1733,44 +1761,10 @@ def create_app(
             faces=np.asarray(proj.faces, dtype=np.int64),
             process=False,
         )
-        bounds = np.asarray(full_mesh.bounds, dtype=np.float64)
-        bmin, bmax = bounds[0], bounds[1]
-        extents = bmax - bmin
-        norm_center = 0.5 * (bmin + bmax)
-        norm_scale = float(max(np.max(extents) * 0.5, 1e-8))
-        proxy_mesh = trimesh.Trimesh(
-            vertices=(np.asarray(full_mesh.vertices, dtype=np.float64) - norm_center[None, :]) / norm_scale,
-            faces=np.asarray(full_mesh.faces, dtype=np.int64),
-            process=False,
-        )
-        from amspaint.mesh.loader import MeshStats
-
-        stats = MeshStats(
+        bundle = _build_bundle_from_trimesh(
+            full_mesh,
             source_path=proj.mesh_name,
             file_format="amspaint",
-            raw_vertices=len(full_mesh.vertices),
-            raw_faces=len(full_mesh.faces),
-            cleaned_vertices=len(full_mesh.vertices),
-            cleaned_faces=len(full_mesh.faces),
-            proxy_vertices=len(proxy_mesh.vertices),
-            proxy_faces=len(proxy_mesh.faces),
-            degenerate_faces_removed=0,
-            duplicate_faces_removed=0,
-            is_decimated=False,
-            is_watertight=bool(full_mesh.is_watertight),
-            manifold_repaired=False,
-            bounds_min=(float(bmin[0]), float(bmin[1]), float(bmin[2])),
-            bounds_max=(float(bmax[0]), float(bmax[1]), float(bmax[2])),
-            extents_mm=(float(extents[0]), float(extents[1]), float(extents[2])),
-            surface_area_mm2=float(full_mesh.area),
-        )
-        bundle = MeshBundle(
-            full_mesh=full_mesh,
-            proxy_mesh=proxy_mesh,
-            norm_center=norm_center,
-            norm_scale=norm_scale,
-            is_decimated=False,
-            stats=stats,
         )
 
         # Ensure face count matches loaded mesh cleanly

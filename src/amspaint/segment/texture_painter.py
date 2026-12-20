@@ -371,6 +371,15 @@ def _canonical_3d_pos_ids(vertices: np.ndarray) -> np.ndarray:
     return inv.astype(np.int64, copy=False)
 
 
+def _edge_in_sorted(keys: np.ndarray, sorted_set: np.ndarray) -> np.ndarray:
+    """Fast vectorized membership check against a sorted 1D int64 key array."""
+    if sorted_set.size == 0 or keys.size == 0:
+        return np.zeros(len(keys), dtype=bool)
+    idx = np.searchsorted(sorted_set, keys)
+    idx = np.minimum(idx, sorted_set.size - 1)
+    return sorted_set[idx] == keys
+
+
 def _conformal_subdivide_pass(
     vertices: np.ndarray,
     faces: np.ndarray,
@@ -393,9 +402,9 @@ def _conformal_subdivide_pass(
     e0_k = np.minimum(p0, p1) * n_pos + np.maximum(p0, p1)
     e1_k = np.minimum(p1, p2) * n_pos + np.maximum(p1, p2)
     e2_k = np.minimum(p2, p0) * n_pos + np.maximum(p2, p0)
-    split_3d_edges = set(np.unique(np.concatenate((e0_k, e1_k, e2_k))).tolist())
+    split_edge_keys = np.unique(np.concatenate((e0_k, e1_k, e2_k)))
 
-    # Check every triangle's 3 edges against split_3d_edges (handles UV seams without T-junctions)
+    # Check every triangle's 3 edges against split_edge_keys (handles UV seams without T-junctions)
     fp0 = pos_id[faces[:, 0]]
     fp1 = pos_id[faces[:, 1]]
     fp2 = pos_id[faces[:, 2]]
@@ -403,9 +412,9 @@ def _conformal_subdivide_pass(
     k1 = np.minimum(fp1, fp2) * n_pos + np.maximum(fp1, fp2)
     k2 = np.minimum(fp2, fp0) * n_pos + np.maximum(fp2, fp0)
 
-    s0 = np.isin(k0, list(split_3d_edges))
-    s1 = np.isin(k1, list(split_3d_edges))
-    s2 = np.isin(k2, list(split_3d_edges))
+    s0 = _edge_in_sorted(k0, split_edge_keys)
+    s1 = _edge_in_sorted(k1, split_edge_keys)
+    s2 = _edge_in_sorted(k2, split_edge_keys)
 
     split_count = s0.astype(np.int8) + s1.astype(np.int8) + s2.astype(np.int8)
     if not np.any(split_count > 0):

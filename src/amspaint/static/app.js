@@ -1080,6 +1080,10 @@ function setPaintMode(mode) {
   if (el.btnAutoPaint) {
     el.btnAutoPaint.textContent = resolved === 'texture' ? 'Quantize Texture' : 'Auto-Paint Mesh';
   }
+  if (el.btnResetRaw) {
+    el.btnResetRaw.textContent =
+      resolved === 'texture' ? 'Reset Raw Quantized Assignment' : 'Reset Raw AI Assignment';
+  }
 }
 
 function syncColorSourceUI() {
@@ -1456,6 +1460,7 @@ async function startAutoPaint() {
         el.paintProgressWrap.hidden = true;
         const label = payload.mode === 'texture' ? 'Texture quantized' : 'Auto-Painted';
         showToast(`${label} in ${Number(payload.elapsed_s || 0).toFixed(2)}s`);
+        setStatusHint(`${label} (${state.nFaces.toLocaleString()} triangles)`);
       } else if (payload.status === 'error') {
         es.close();
         state.activeJobSource = null;
