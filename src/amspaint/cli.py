@@ -207,6 +207,15 @@ def paint(
         )
         raise typer.Exit(1)
 
+    engine_norm = engine.strip().lower()
+    if engine_norm not in ("auto", "qwen_vl", "siglip"):
+        typer.secho(
+            f"Invalid --engine {engine!r}; expected one of: auto, qwen_vl, siglip.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+
     from amspaint.export.bambu_3mf import export_bambu_3mf
     from amspaint.mesh.loader import MeshLoadError, load_and_prepare_mesh
     from amspaint.presets.spools import default_rack, parse_spools_spec
@@ -264,7 +273,7 @@ def paint(
                 min_faces=min_island_faces,
                 min_area_mm2=min_island_area,
                 slider=slider,
-                matcher_backend=engine,  # type: ignore[arg-type]
+                matcher_backend=engine_norm,  # type: ignore[arg-type]
                 style_prompt=style,
                 auto_symmetry=symmetry,
                 progress_cb=_on_progress,

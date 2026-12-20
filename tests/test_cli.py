@@ -46,6 +46,20 @@ def test_cli_inspect_3mf(tmp_path: Path) -> None:
     assert "A1" in res.stdout
 
 
+def test_cli_paint_rejects_invalid_engine_and_mode(tmp_path: Path) -> None:
+    mesh = trimesh.creation.icosphere(subdivisions=1, radius=10.0)
+    stl_path = tmp_path / "ico.stl"
+    mesh.export(stl_path)
+
+    bad_mode = runner.invoke(app, ["paint", str(stl_path), "--mode", "bogus"])
+    assert bad_mode.exit_code == 1
+    assert "Invalid --mode" in bad_mode.output
+
+    bad_engine = runner.invoke(app, ["paint", str(stl_path), "--engine", "bogus"])
+    assert bad_engine.exit_code == 1
+    assert "Invalid --engine" in bad_engine.output
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA RTX 4090 GPU required for E2E paint test")
 def test_cli_real_gpu_paint_3dbenchy_end_to_end(tmp_path: Path) -> None:
     os.environ.setdefault("HF_HOME", r"D:\hf-cache")

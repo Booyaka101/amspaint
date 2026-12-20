@@ -609,7 +609,7 @@ def execute_paint_pipeline(
     match_span = 0.89 - match_start
 
     if use_vlm:
-        emit_progress(progress_cb, "siglip", match_start, "Painting 3D parts holistically with Qwen3-VL...")
+        emit_progress(progress_cb, "vlm", match_start, "Painting 3D parts holistically with Qwen3-VL...")
         painter = QwenVLPainter()
         try:
             match_res = painter.paint_regions(
@@ -620,7 +620,7 @@ def execute_paint_pipeline(
                     style_prompt=style_prompt,
                     enforce_symmetry=auto_symmetry,
                 ),
-                progress_cb=lambda _s, f, m: emit_progress(progress_cb, "siglip", match_start + match_span * f, m),
+                progress_cb=lambda _s, f, m: emit_progress(progress_cb, "vlm", match_start + match_span * f, m),
             )
         finally:
             painter.unload()
@@ -870,7 +870,9 @@ class StudioSession:
             "painter_backend": self.painter_backend,
             "symmetry_score": self.symmetry_score,
             "symmetric_pairs": [list(pair) for pair in self.symmetric_pairs],
-            "can_recolorize": self.cached_segmentation is not None,
+            "can_recolorize": (
+                self.cached_segmentation is not None and self.paint_mode == "ai"
+            ),
         }
 
 
@@ -886,6 +888,8 @@ class PaintJob:
     message: str = "Queued"
     elapsed_s: float = 0.0
     error: str | None = None
+    mode: str = ""
+    geometry_changed: bool = False
     events: list[dict[str, Any]] = field(default_factory=list)
     subscribers: list[queue.Queue[dict[str, Any]]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -922,6 +926,10 @@ def _publish_job_event(job: PaintJob, payload: dict[str, Any]) -> None:
             job.elapsed_s = float(payload["elapsed_s"])
         if "error" in payload:
             job.error = payload["error"]
+        if "mode" in payload:
+            job.mode = str(payload["mode"])
+        if "geometry_changed" in payload:
+            job.geometry_changed = bool(payload["geometry_changed"])
         job.events.append(payload)
         for sub in list(job.subscribers):
             try:
@@ -947,7 +955,7 @@ class PaintRequest(BaseModel):
     slider: float = Field(0.15, ge=0.0, le=1.0)
     flush_grams_per_swap: float = Field(0.45, ge=0.0, le=10.0)
     matcher_backend: Literal["auto", "qwen_vl", "siglip"] = "auto"
-    style_prompt: str = ""
+    style_prompt: str = Field("", max_length=500)
     auto_symmetry: bool = True
     recolorize_only: bool = False
 
@@ -1375,9 +1383,20 @@ def create_app(
                     raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
             rack_snapshot = session.rack
             src_bundle = session.source_bundle or session.bundle
+            has_cached_seg = (
+                session.cached_segmentation is not None
+                and len(session.cached_segmentation.face_regions) == len(src_bundle.proxy_mesh.faces)
+            )
 
         try:
-            resolved_mode = resolve_paint_mode(req.mode, src_bundle, rack_snapshot)
+            resolved_mode = resolve_paint_mode(
+                req.mode,
+                src_bundle,
+                rack_snapshot,
+                has_explicit_prompts=(
+                    True if (req.recolorize_only and req.mode == "auto" and has_cached_seg) else None
+                ),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if req.auto_spools is not None and resolved_mode != "texture":
@@ -1385,8 +1404,13 @@ def create_app(
                 status_code=400,
                 detail="auto_spools requires texture mode on a textured or vertex-colored mesh.",
             )
+        if req.recolorize_only and resolved_mode != "ai":
+            raise HTTPException(
+                status_code=400,
+                detail="recolorize_only requires AI mode.",
+            )
 
-        job = PaintJob(job_id=uuid.uuid4().hex[:12], session_id=session_id)
+        job = PaintJob(job_id=uuid.uuid4().hex[:12], session_id=session_id, mode=resolved_mode)
         jobs.put(job.job_id, job)
 
         def _worker() -> None:
@@ -1415,6 +1439,8 @@ def create_app(
                         and req.recolorize_only
                         and session.cached_segmentation is not None
                         and session.cached_seg_symmetry == req.auto_symmetry
+                        and len(session.cached_segmentation.face_regions)
+                        == len(src_bundle.proxy_mesh.faces)
                     ):
                         existing_seg = session.cached_segmentation
                 if resolved_mode == "texture":
@@ -1450,7 +1476,7 @@ def create_app(
                         slider=req.slider,
                         flush_grams_per_swap=req.flush_grams_per_swap,
                         matcher_backend=req.matcher_backend,
-                        style_prompt=req.style_prompt,
+                        style_prompt=req.style_prompt.strip(),
                         auto_symmetry=req.auto_symmetry,
                         existing_segmentation=existing_seg,
                         progress_cb=lambda st, fr, msg: _publish_job_event(
@@ -1574,6 +1600,8 @@ def create_app(
                 "message": job.message,
                 "elapsed_s": job.elapsed_s,
                 "error": job.error,
+                "mode": job.mode,
+                "geometry_changed": job.geometry_changed,
             }
 
     @app.get("/api/job/{job_id}/events")
@@ -1742,7 +1770,11 @@ def create_app(
                     detail=f"Slots must be in 0..{n_slots - 1}.",
                 )
             if req.from_slot == req.to_slot:
-                return {"replaced_count": 0, "swap_summary": session.swap_summary()}
+                return {
+                    "replaced_count": 0,
+                    "swap_summary": session.swap_summary(),
+                    "regions": session.regions,
+                }
             indices = np.flatnonzero(session.face_slots == req.from_slot)
             applied = _apply_manual_face_slots(session, indices, req.to_slot)
             for reg in session.regions:

@@ -13,7 +13,7 @@
       }
     }
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=7">
+  <link rel="stylesheet" href="/static/styles.css?v=9">
 </head>
 <body>
   <div class="studio-shell">
@@ -284,29 +284,29 @@
             <div id="ai-mode-opts" class="mode-opts">
               <div class="field-row">
                 <span class="field-label">Painter Engine</span>
-                <div class="seg-group" id="painter-engine-group">
-                  <button class="seg-btn active" data-engine="auto" type="button" title="Holistic Qwen3-VL Set-of-Mark reasoning with part names">Qwen3-VL</button>
-                  <button class="seg-btn" data-engine="siglip" type="button" title="Fast SigLIP crop scoring fallback">SigLIP</button>
+                <div class="seg-group" id="painter-engine-group" role="group" aria-label="AI painter engine">
+                  <button class="seg-btn active" data-engine="auto" type="button" aria-pressed="true" title="Holistic Qwen3-VL Set-of-Mark reasoning with part names">Qwen3-VL</button>
+                  <button class="seg-btn" data-engine="siglip" type="button" aria-pressed="false" title="Fast SigLIP crop scoring fallback">SigLIP</button>
                 </div>
               </div>
 
               <div class="field-row">
                 <span class="field-label">Multi-View Quality</span>
-                <div class="seg-group" id="view-preset-group">
-                  <button class="seg-btn" data-views="8" type="button">Fast 8</button>
-                  <button class="seg-btn active" data-views="16" type="button">Std 16</button>
-                  <button class="seg-btn" data-views="24" type="button">Hi 24</button>
+                <div class="seg-group" id="view-preset-group" role="group" aria-label="Multi-view render quality">
+                  <button class="seg-btn" data-views="8" type="button" aria-pressed="false">Fast 8</button>
+                  <button class="seg-btn active" data-views="16" type="button" aria-pressed="true">Std 16</button>
+                  <button class="seg-btn" data-views="24" type="button" aria-pressed="false">Hi 24</button>
                 </div>
               </div>
 
               <div class="field-row">
                 <label class="switch-row" for="chk-auto-symmetry">
                   <span class="field-label">Symmetry Lock (Auto Mirror)</span>
-                  <input id="chk-auto-symmetry" type="checkbox" switch checked>
+                  <input id="chk-auto-symmetry" type="checkbox" checked>
                 </label>
               </div>
 
-              <input id="paint-style-prompt" class="style-prompt-input" type="text" placeholder="Optional style (e.g. classic red tugboat)" aria-label="Optional overall style hint">
+              <input id="paint-style-prompt" class="style-prompt-input" type="text" maxlength="500" placeholder="Optional style (e.g. classic red tugboat)" aria-label="Optional overall style hint">
             </div>
 
             <div id="texture-mode-opts" class="mode-opts" hidden>
@@ -455,6 +455,6 @@
   <!-- Toast Stack -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=7"></script>
+  <script type="module" src="/static/app.js?v=9"></script>
 </body>
 </html>

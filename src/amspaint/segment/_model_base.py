@@ -35,7 +35,17 @@ class BaseVisionModel:
         ensure_hf_home()
         self.model_id = model_id
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.dtype = self._cuda_dtype if self.device.startswith("cuda") else torch.float32
+        if self.device.startswith("cuda"):
+            if (
+                self._cuda_dtype is torch.bfloat16
+                and torch.cuda.is_available()
+                and not torch.cuda.is_bf16_supported()
+            ):
+                self.dtype = torch.float16
+            else:
+                self.dtype = self._cuda_dtype
+        else:
+            self.dtype = torch.float32
         self._processor: Any = None
         self._model: Any = None
 

@@ -87,10 +87,13 @@ def is_qwen_vl_cached(model_id: str = DEFAULT_VLM_MODEL_ID) -> bool:
     snapshots_dir = hf_home / "hub" / f"models--{model_id.replace('/', '--')}" / "snapshots"
     if not snapshots_dir.exists():
         return False
-    return any(
-        snap.is_dir() and (snap / "config.json").exists()
-        for snap in snapshots_dir.iterdir()
-    )
+    try:
+        return any(
+            snap.is_dir() and (snap / "config.json").exists()
+            for snap in snapshots_dir.iterdir()
+        )
+    except OSError:
+        return False
 
 
 def is_qwen_vl_available(*, require_cached: bool = False, model_id: str = DEFAULT_VLM_MODEL_ID) -> bool:
@@ -118,11 +121,16 @@ class VlmPaintConfig:
 
 
 def _load_badge_fonts() -> tuple[ImageFont.ImageFont | ImageFont.FreeTypeFont, ImageFont.ImageFont | ImageFont.FreeTypeFont]:
+    for font_name in ("arialbd.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            badge_font = ImageFont.truetype(font_name, 15)
+            title_font = ImageFont.truetype(font_name, 13)
+            return badge_font, title_font
+        except OSError:
+            continue
     try:
-        badge_font = ImageFont.truetype("arialbd.ttf", 15)
-        title_font = ImageFont.truetype("arialbd.ttf", 13)
-        return badge_font, title_font
-    except Exception:
+        return ImageFont.load_default(size=15), ImageFont.load_default(size=13)
+    except TypeError:
         default = ImageFont.load_default()
         return default, default
 
@@ -134,16 +142,21 @@ def _draw_badge(
     label: str,
     font: ImageFont.ImageFont | ImageFont.FreeTypeFont,
 ) -> None:
-    half_w = 11 if len(label) == 1 else 15
+    l, t, r, b = draw.textbbox((0, 0), label, font=font)
+    tw, th = r - l, b - t
+    pad_x, pad_y = 6, 3
+    half_w = max(11, round(tw * 0.5) + pad_x)
+    half_h = max(10, round(th * 0.5) + pad_y)
     draw.rounded_rectangle(
-        [bx - half_w, by - 10, bx + half_w, by + 10],
+        [bx - half_w, by - half_h, bx + half_w, by + half_h],
         radius=4,
         fill=(15, 17, 22),
         outline=(255, 255, 255),
         width=2,
     )
-    tx_off = -5 if len(label) == 1 else -9
-    draw.text((bx + tx_off, by - 8), label, fill=(255, 255, 255), font=font)
+    tx = bx - l - tw * 0.5
+    ty = by - t - th * 0.5
+    draw.text((tx, ty), label, fill=(255, 255, 255), font=font)
 
 
 def render_som_contact_sheet(
@@ -199,8 +212,16 @@ def render_som_contact_sheet(
             width=2,
         )
         title = _VIEW_TITLES[si] if si < len(_VIEW_TITLES) else f"View {si + 1}"
-        draw.rounded_rectangle([ox + 8, oy + 8, ox + 114, oy + 28], radius=4, fill=(26, 28, 34))
-        draw.text((ox + 14, oy + 11), title, fill=(222, 226, 236), font=title_font)
+        tl, tt, tr, tb = draw.textbbox((0, 0), title, font=title_font)
+        tw, th = tr - tl, tb - tt
+        pill_w = max(84, tw + 14)
+        pill_h = max(20, th + 8)
+        draw.rounded_rectangle(
+            [ox + 8, oy + 8, ox + 8 + pill_w, oy + 8 + pill_h],
+            radius=4,
+            fill=(26, 28, 34),
+        )
+        draw.text((ox + 15 - tl, oy + 8 + (pill_h - th) * 0.5 - tt), title, fill=(222, 226, 236), font=title_font)
 
         fg = view.face_id_map >= 0
         if not np.any(fg):
@@ -282,13 +303,20 @@ def build_region_geometry_summary(
 
 
 def _strip_json_wrappers(raw_text: str) -> str:
-    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL | re.IGNORECASE).strip()
     fence = re.search(r"```(?:json)?\s*(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
     if fence:
         cleaned = fence.group(1).strip()
-    match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
-    if match:
-        return match.group(0)
+    decoder = json.JSONDecoder()
+    pos = 0
+    while (start := cleaned.find("{", pos)) != -1:
+        try:
+            obj, end = decoder.raw_decode(cleaned, start)
+            if isinstance(obj, dict):
+                return cleaned[start:end]
+        except json.JSONDecodeError:
+            pass
+        pos = start + 1
     return cleaned
 
 
@@ -327,7 +355,8 @@ def _resolve_bay_slot(
         if idx_1 in bay_to_slot.values():
             return idx_1, True
     lower_tok = str(bay_raw).strip().lower()
-    for sp_name, slot_idx in spool_name_lookup.items():
+    # Check longer names first so "dark red" matches before "red"
+    for sp_name, slot_idx in sorted(spool_name_lookup.items(), key=lambda kv: len(kv[0]), reverse=True):
         if sp_name and sp_name in lower_tok:
             return slot_idx, True
     return default_slot, False
@@ -358,8 +387,13 @@ def parse_vlm_paint_response(
     if not isinstance(raw_regions, dict):
         raw_regions = {}
 
-    # Normalize keys to uppercase so "a" or "A" both match
-    norm_regions: dict[str, Any] = {str(k).strip().upper(): v for k, v in raw_regions.items()}
+    # Normalize keys to uppercase so "a", "A", or "Region A" all match
+    norm_regions: dict[str, Any] = {}
+    for k, v in raw_regions.items():
+        norm_key = str(k).strip().upper()
+        if norm_key.startswith("REGION "):
+            norm_key = norm_key[7:].strip()
+        norm_regions[norm_key] = v
     spool_name_lookup = {name.lower(): idx for idx, name in (spool_names or {}).items() if name}
 
     region_slots: dict[int, int] = {}
@@ -553,7 +587,7 @@ class QwenVLPainter(BaseVisionModel):
             for rid in range(num_regions)
         }
 
-        face_slots = np.empty(num_faces, dtype=np.int32)
+        face_slots = np.full(num_faces, int(dominant_slot), dtype=np.int32)
         for rid, slot in region_slots.items():
             face_slots[face_regions == rid] = int(slot)
 

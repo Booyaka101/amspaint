@@ -392,7 +392,7 @@ def detect_bilateral_symmetry(
             if abs(float(axis_n[2])) < 0.35:
                 candidates.append((axis_n, w_mean))
                 candidates.append((axis_n, b_mid))
-    except Exception:
+    except (np.linalg.LinAlgError, ValueError):
         pass
 
     tree = cKDTree(centers)
@@ -471,12 +471,13 @@ def clean_and_consolidate_regions(
             fr[fr == b] = a
 
         # Pass 2: Merge tiny speckles or over-split excess into the lowest-dihedral adjacent neighbor
+        min_keep = min(4, max(1, int(max_regions)))
         while True:
             uniq = np.unique(fr)
-            if len(uniq) <= 4:
+            if len(uniq) <= min_keep:
                 break
             reg_areas = {r: float(areas[fr == r].sum()) for r in uniq.tolist()}
-            smallest = min(reg_areas, key=lambda r: reg_areas[r])
+            smallest = min(reg_areas, key=lambda r: (reg_areas[r], r))
             if reg_areas[smallest] >= min_region_area_ratio * total_area and len(uniq) <= max_regions:
                 break
             m_u = fr[adj[:, 0]] == smallest
@@ -488,7 +489,7 @@ def clean_and_consolidate_regions(
                 break
             nb_ids = nbrs[keep]
             nb_angs = angs[keep]
-            best_nb = min(set(nb_ids.tolist()), key=lambda nb: float(nb_angs[nb_ids == nb].mean()))
+            best_nb = min(set(nb_ids.tolist()), key=lambda nb: (float(nb_angs[nb_ids == nb].mean()), nb))
             fr[fr == smallest] = best_nb
 
     uniq = np.unique(fr)

@@ -231,6 +231,52 @@ def _build_projection_matrix(
     return _perspective(fov_deg, aspect, near, far)
 
 
+def _build_camera_views(
+    directions: list[np.ndarray],
+    *,
+    camera_distance: float,
+    fov_deg: float,
+    projection: Literal["perspective", "orthographic"],
+    ortho_half_extent: float,
+    aspect: float,
+    up_axis: Literal["z", "y"],
+) -> list[CameraView]:
+    target = np.zeros(3, dtype=np.float64)
+    up = (
+        np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        if up_axis == "z"
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    proj = _build_projection_matrix(
+        camera_distance=camera_distance,
+        fov_deg=fov_deg,
+        projection=projection,
+        ortho_half_extent=ortho_half_extent,
+        aspect=aspect,
+    )
+    views: list[CameraView] = []
+    for idx, direction in enumerate(directions):
+        eye = direction * float(camera_distance)
+        view_mat = _look_at(eye, target, up)
+        views.append(
+            CameraView(
+                view_index=idx,
+                eye=eye.astype(np.float32),
+                target=target.astype(np.float32),
+                up=up.astype(np.float32),
+                view_matrix=view_mat,
+                proj_matrix=proj,
+            )
+        )
+    return views
+
+
+def _spherical_direction(cos_eq: float, sin_eq: float, polar: float, up_axis: Literal["z", "y"]) -> np.ndarray:
+    if up_axis == "z":
+        return np.array([cos_eq, sin_eq, polar], dtype=np.float64)
+    return np.array([cos_eq, polar, sin_eq], dtype=np.float64)
+
+
 def turntable_views(
     azimuths_deg: tuple[float, ...] = (35.0, 125.0, 215.0, 305.0),
     *,
@@ -246,49 +292,27 @@ def turntable_views(
     if not azimuths_deg:
         raise ValueError("azimuths_deg must not be empty")
 
-    target = np.zeros(3, dtype=np.float64)
-    up = (
-        np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        if up_axis == "z"
-        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    )
-    proj = _build_projection_matrix(
+    elev_rad = math.radians(elevation_deg)
+    cos_el = math.cos(elev_rad)
+    sin_el = math.sin(elev_rad)
+    directions = [
+        _spherical_direction(
+            math.cos(math.radians(az_deg)) * cos_el,
+            math.sin(math.radians(az_deg)) * cos_el,
+            sin_el,
+            up_axis,
+        )
+        for az_deg in azimuths_deg
+    ]
+    return _build_camera_views(
+        directions,
         camera_distance=camera_distance,
         fov_deg=fov_deg,
         projection=projection,
         ortho_half_extent=ortho_half_extent,
         aspect=aspect,
+        up_axis=up_axis,
     )
-    elev_rad = math.radians(elevation_deg)
-    cos_el = math.cos(elev_rad)
-    sin_el = math.sin(elev_rad)
-
-    views: list[CameraView] = []
-    for idx, az_deg in enumerate(azimuths_deg):
-        az_rad = math.radians(az_deg)
-        if up_axis == "z":
-            direction = np.array(
-                [math.cos(az_rad) * cos_el, math.sin(az_rad) * cos_el, sin_el],
-                dtype=np.float64,
-            )
-        else:
-            direction = np.array(
-                [math.cos(az_rad) * cos_el, sin_el, math.sin(az_rad) * cos_el],
-                dtype=np.float64,
-            )
-        eye = direction * float(camera_distance)
-        view_mat = _look_at(eye, target, up)
-        views.append(
-            CameraView(
-                view_index=idx,
-                eye=eye.astype(np.float32),
-                target=target.astype(np.float32),
-                up=up.astype(np.float32),
-                view_matrix=view_mat,
-                proj_matrix=proj,
-            )
-        )
-    return views
 
 
 def fibonacci_sphere_views(
@@ -306,49 +330,29 @@ def fibonacci_sphere_views(
         raise ValueError("num_views must be >= 1")
 
     golden_angle = math.pi * (3.0 - math.sqrt(5.0))
-    target = np.zeros(3, dtype=np.float64)
-    up = (
-        np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        if up_axis == "z"
-        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    )
-    proj = _build_projection_matrix(
-        camera_distance=camera_distance,
-        fov_deg=fov_deg,
-        projection=projection,
-        ortho_half_extent=ortho_half_extent,
-        aspect=aspect,
-    )
-
-    views: list[CameraView] = []
+    directions: list[np.ndarray] = []
     for idx in range(num_views):
         # Midpoint sampling avoids exact poles while maintaining uniform area spacing
         polar = 1.0 - 2.0 * ((idx + 0.5) / float(num_views))
         radius_eq = math.sqrt(max(0.0, 1.0 - polar * polar))
         theta = golden_angle * idx
-        if up_axis == "z":
-            direction = np.array(
-                [math.cos(theta) * radius_eq, math.sin(theta) * radius_eq, polar],
-                dtype=np.float64,
-            )
-        else:
-            direction = np.array(
-                [math.cos(theta) * radius_eq, polar, math.sin(theta) * radius_eq],
-                dtype=np.float64,
-            )
-        eye = direction * float(camera_distance)
-        view_mat = _look_at(eye, target, up)
-        views.append(
-            CameraView(
-                view_index=idx,
-                eye=eye.astype(np.float32),
-                target=target.astype(np.float32),
-                up=up.astype(np.float32),
-                view_matrix=view_mat,
-                proj_matrix=proj,
+        directions.append(
+            _spherical_direction(
+                math.cos(theta) * radius_eq,
+                math.sin(theta) * radius_eq,
+                polar,
+                up_axis,
             )
         )
-    return views
+    return _build_camera_views(
+        directions,
+        camera_distance=camera_distance,
+        fov_deg=fov_deg,
+        projection=projection,
+        ortho_half_extent=ortho_half_extent,
+        aspect=aspect,
+        up_axis=up_axis,
+    )
 
 
 class ModernGLRenderer:
@@ -487,6 +491,8 @@ class ModernGLRenderer:
                 up_axis=cfg.up_axis,
             )
         )
+        if not cameras:
+            raise ValueError("cameras must not be empty")
 
         if cfg.double_sided:
             self.ctx.disable(moderngl.CULL_FACE)

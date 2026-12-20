@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
 import torch
 import trimesh
+from PIL import Image
 
 from amspaint.mesh.loader import load_and_prepare_mesh
-from amspaint.render.moderngl_views import RenderConfig, render_multiview, turntable_views
+from amspaint.render.moderngl_views import (
+    RenderConfig,
+    fibonacci_sphere_views,
+    render_multiview,
+    turntable_views,
+)
 from amspaint.segment.sam_lifter import (
     Sam2MeshLifter,
     SamLifterConfig,
+    SegmentationResult,
     clean_and_consolidate_regions,
     detect_bilateral_symmetry,
 )
@@ -21,9 +29,14 @@ from amspaint.segment.siglip_matcher import SpoolTarget
 from amspaint.segment.vlm_painter import (
     QwenVLPainter,
     VlmPaintConfig,
+    _resolve_bay_slot,
+    _strip_json_wrappers,
+    bay_label_for_slot,
     build_region_geometry_summary,
     is_qwen_vl_available,
+    is_qwen_vl_cached,
     parse_vlm_paint_response,
+    region_letter_label,
     render_som_contact_sheet,
 )
 
@@ -141,6 +154,164 @@ def test_render_som_contact_sheet_and_turntable_views() -> None:
     summary = build_region_geometry_summary(mesh, face_regions, 2, symmetric_pairs=[])
     assert "Region A" in summary
     assert "Region B" in summary
+
+
+def test_strip_json_wrappers_and_bay_resolution_edge_cases() -> None:
+    raw = (
+        '<THINK>reasoning with {ignored}</THINK>\n'
+        'Result: {"object": "robot", "regions": {"Region A": "a2", "B": {"part": "arm", "bay": "Dark Red"}}} '
+        'trailing note {not json}'
+    )
+    extracted = _strip_json_wrappers(raw)
+    assert extracted.startswith('{"object": "robot"')
+    assert extracted.endswith("}")
+
+    bay_map = {"A1": 0, "A2": 1, "A3": 2, "A4": 3}
+    names = {0: "Red", 1: "Dark Red", 2: "White", 3: "Black"}
+    obj, slots, rnames, _ = parse_vlm_paint_response(
+        raw,
+        num_regions=2,
+        bay_to_slot=bay_map,
+        spool_names=names,
+        dominant_slot=2,
+    )
+    assert obj == "robot"
+    assert slots == {0: 1, 1: 1}
+    assert rnames[1] == "Arm"
+
+    # Longest spool name matches before shorter substring
+    lookup = {"red": 0, "dark red": 1}
+    assert _resolve_bay_slot("Dark Red", bay_map, lookup, 2) == (1, True)
+    assert _resolve_bay_slot("3", bay_map, lookup, 2) == (2, True)
+    assert _resolve_bay_slot("bay A4", bay_map, lookup, 2) == (3, True)
+    assert _resolve_bay_slot("unknown", bay_map, lookup, 2) == (2, False)
+
+    # Symmetry donor transfer when only b matched, and disabled symmetry
+    sym_raw = '{"object": "cat", "regions": {"A": {"part": "bad", "bay": "ZZ"}, "B": {"part": "ear", "bay": "A3"}}}'
+    _, s_on, n_on, r_on = parse_vlm_paint_response(
+        sym_raw,
+        num_regions=2,
+        bay_to_slot=bay_map,
+        dominant_slot=0,
+        symmetric_pairs=[(0, 1)],
+        enforce_symmetry=True,
+    )
+    assert s_on == {0: 2, 1: 2}
+    assert n_on[0] == "Ear"
+    assert "symmetry" in r_on[0]
+
+    _, s_off, _, _ = parse_vlm_paint_response(
+        sym_raw,
+        num_regions=2,
+        bay_to_slot=bay_map,
+        dominant_slot=0,
+        symmetric_pairs=[(0, 1)],
+        enforce_symmetry=False,
+    )
+    assert s_off == {0: 0, 1: 2}
+
+    assert region_letter_label(-1) == "?"
+    assert region_letter_label(0) == "A"
+    assert region_letter_label(25) == "Z"
+    assert region_letter_label(26) == "AA"
+    assert bay_label_for_slot(0) == "A1"
+    assert bay_label_for_slot(15) == "D4"
+
+
+def test_qwen_vl_painter_mocked_cpu_flow_and_guards() -> None:
+    mesh = trimesh.creation.icosphere(subdivisions=2, radius=0.8)
+    face_regions = (mesh.triangles_center[:, 2] >= 0.0).astype(np.int32)
+    # Include an out-of-range label to ensure face_slots never leaves uninitialized memory
+    face_regions[0] = -1
+    seg = SegmentationResult(
+        face_regions=face_regions,
+        num_regions=2,
+        regions=[],
+        view_label_maps=[],
+        symmetric_pairs=[],
+    )
+    ref_img = Image.new("RGB", (32, 32), (200, 30, 30))
+    spools = [
+        SpoolTarget(0, "Red", "#C12E1F", "top half", reference_image=ref_img),
+        SpoolTarget(1, "White", "#F4F5F6", "bottom half"),
+    ]
+
+    painter = QwenVLPainter(device="cpu")
+    with pytest.raises(ValueError, match="SpoolTarget"):
+        painter.paint_regions(mesh, seg, [])
+
+    empty_seg = SegmentationResult(
+        face_regions=np.zeros(0, dtype=np.int32),
+        num_regions=0,
+        regions=[],
+        view_label_maps=[],
+    )
+    empty_res = painter.paint_regions(mesh, empty_seg, spools)
+    assert empty_res.backend_used == "qwen_vl"
+    assert len(empty_res.face_slots) == 0
+
+    class _FakeInputs(dict):
+        def __init__(self) -> None:
+            super().__init__(input_ids=torch.tensor([[1, 2, 3]]))
+            self.input_ids = self["input_ids"]
+
+        def to(self, _device: str) -> _FakeInputs:
+            return self
+
+    fake_model = MagicMock()
+    fake_model.generate.return_value = torch.tensor([[1, 2, 3, 4, 5]])
+    fake_processor = MagicMock()
+    fake_processor.apply_chat_template.return_value = "prompt"
+    fake_processor.return_value = _FakeInputs()
+    fake_processor.batch_decode.return_value = [
+        '{"object": "sphere", "regions": {"A": {"part": "red bottom", "bay": "A2"}, "B": {"part": "blue top", "bay": "A1"}}}'
+    ]
+    painter._ensure_loaded = lambda: (fake_model, fake_processor)  # type: ignore[method-assign]
+
+    stages: list[str] = []
+    res = painter.paint_regions(
+        mesh,
+        seg,
+        spools,
+        config=VlmPaintConfig(cell_size=128, style_prompt="bold contrast"),
+        progress_cb=lambda s, _f, _m: stages.append(s),
+    )
+    assert res.backend_used == "qwen_vl"
+    assert res.object_name == "sphere"
+    assert res.region_slots == {0: 1, 1: 0}
+    assert res.region_names == {0: "Bottom", 1: "Top"}
+    assert set(res.face_slots.tolist()).issubset({0, 1})
+    assert "vlm_render" in stages and "vlm_done" in stages
+    assert len(fake_processor.call_args.kwargs["images"]) == 2
+
+
+def test_is_qwen_vl_cached_and_camera_and_symmetry_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    model_id = "test/fake-vlm"
+    assert not is_qwen_vl_cached(model_id)
+    assert not is_qwen_vl_available(require_cached=True, model_id=model_id) or not torch.cuda.is_available()
+
+    snap = tmp_path / "hub" / "models--test--fake-vlm" / "snapshots" / "abc123"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}", encoding="utf-8")
+    assert is_qwen_vl_cached(model_id)
+
+    with pytest.raises(ValueError, match="azimuths_deg"):
+        turntable_views(())
+    with pytest.raises(ValueError, match="num_views"):
+        fibonacci_sphere_views(0)
+    cams_y = turntable_views((0.0, 90.0), projection="orthographic", up_axis="y")
+    assert len(cams_y) == 2
+
+    tiny = trimesh.Trimesh(vertices=[[0, 0, 0], [1, 0, 0], [0, 1, 0]], faces=[[0, 1, 2]])
+    mirror, score = detect_bilateral_symmetry(tiny)
+    assert mirror is None and score == 0.0
+
+    # max_regions < 4 should be respected by clean_and_consolidate_regions
+    ico = trimesh.creation.icosphere(subdivisions=2, radius=1.0)
+    raw = (np.arange(len(ico.faces), dtype=np.int32) % 6)
+    reduced = clean_and_consolidate_regions(ico, raw, max_regions=2)
+    assert len(np.unique(reduced)) <= 2
 
 
 @pytest.mark.skipif(
