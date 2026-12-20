@@ -113,7 +113,7 @@ amspaint inspect-3mf 3dbenchy_painted.3mf
 .\.venv\Scripts\python.exe -m pytest tests -v
 ```
 
-Observed on Windows 11 + RTX 4090 (`HF_HOME=D:\hf-cache`): 44 tests passed (including CPU UV-texture/OBJ+MTL/PLY quantization, conformal manifold edge subdivision, Lab k-means++ `--auto-spools`, ModernGL Z-up FBO exactness, >100k-face decimation + KD-tree projection, 16-slot `.3mf` round-trip, Z-layer swap optimizer, FastAPI `TestClient` suite, PrusaSlicer CLI `--info` check, and end-to-end GPU CLI `amspaint paint` on `3dbenchy.stl`).
+Observed on Windows 11 + RTX 4090 (`HF_HOME=D:\hf-cache`): 49 tests passed (including CPU UV-texture/OBJ+MTL/PLY quantization, glTF wrap/clamp/alpha-cutout edge cases, conformal manifold edge subdivision, Lab k-means++ `--auto-spools`, ModernGL Z-up FBO exactness, >100k-face decimation + KD-tree projection, 16-slot `.3mf` round-trip, Z-layer swap optimizer, FastAPI `TestClient` suite, PrusaSlicer CLI `--info` check, and end-to-end GPU CLI `amspaint paint` on `3dbenchy.stl`).
 
 ## Limitations
 
