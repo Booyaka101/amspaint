@@ -29,6 +29,7 @@ class BaseVisionModel:
     _model_cls: Any = None
     _processor_cls: Any = None
     _cuda_dtype: torch.dtype = torch.float16
+    _load_with_dtype: bool = False
 
     def __init__(self, model_id: str, *, device: str | None = None) -> None:
         ensure_hf_home()
@@ -41,11 +42,18 @@ class BaseVisionModel:
     def _ensure_loaded(self) -> tuple[Any, Any]:
         if self._model is None or self._processor is None:
             self._processor = self._processor_cls.from_pretrained(self.model_id)
-            self._model = (
-                self._model_cls.from_pretrained(self.model_id)
-                .to(self.device, dtype=self.dtype)
-                .eval()
-            )
+            if self._load_with_dtype:
+                self._model = (
+                    self._model_cls.from_pretrained(self.model_id, dtype=self.dtype)
+                    .to(self.device)
+                    .eval()
+                )
+            else:
+                self._model = (
+                    self._model_cls.from_pretrained(self.model_id)
+                    .to(self.device, dtype=self.dtype)
+                    .eval()
+                )
         return self._model, self._processor
 
     def unload(self) -> None:

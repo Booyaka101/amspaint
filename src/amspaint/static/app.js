@@ -23,6 +23,13 @@ const state = {
   colorSourceKind: 'none',
   paintMode: 'ai', // 'ai' | 'texture'
   subdivideEdges: true,
+  matcherBackend: 'auto',
+  autoSymmetry: true,
+  regions: [],
+  objectName: '',
+  painterBackend: '',
+  symmetryScore: 0,
+  canRecolorize: false,
   wireframe: false,
   turntable: false,
   showPlate: true,
@@ -122,7 +129,11 @@ const el = {
   chkSubdivideEdges: document.getElementById('chk-subdivide-edges'),
   textureSourceNote: document.getElementById('texture-source-note'),
   viewPresetBtns: document.querySelectorAll('#view-preset-group .seg-btn'),
+  painterEngineBtns: document.querySelectorAll('#painter-engine-group .seg-btn'),
+  chkAutoSymmetry: document.getElementById('chk-auto-symmetry'),
+  paintStylePrompt: document.getElementById('paint-style-prompt'),
   btnAutoPaint: document.getElementById('btn-auto-paint'),
+  btnRecolorize: document.getElementById('btn-recolorize'),
   paintProgressWrap: document.getElementById('paint-progress-wrap'),
   paintProgressBar: document.getElementById('paint-progress-bar'),
   paintStatusMsg: document.getElementById('paint-status-msg'),
@@ -142,6 +153,8 @@ const el = {
   flushGramsVal: document.getElementById('flush-grams-val'),
   spoolUsageList: document.getElementById('spool-usage-list'),
   btnResetRaw: document.getElementById('btn-reset-raw'),
+  detectedObjectBanner: document.getElementById('detected-object-banner'),
+  partsList: document.getElementById('parts-list'),
   regionSummaryTag: document.getElementById('region-summary-tag'),
   regionInfo: document.getElementById('region-info'),
   regionRecolorStrip: document.getElementById('region-recolor-strip'),
@@ -1030,6 +1043,11 @@ async function loadEnvironmentAndCatalog() {
     el.gpuDot.className = 'dot err';
     el.gpuStatusText.textContent = 'CPU fallback (no CUDA)';
   }
+  if (el.autopaintMeta) {
+    el.autopaintMeta.textContent = health.vlm_ready
+      ? 'Qwen3-VL'
+      : (health.cuda_available ? 'SigLIP GPU' : 'CPU');
+  }
 
   if (health.slicers && health.slicers.length > 0) {
     el.slicerStatusText.textContent = `Slicer: ${health.slicers[0].name}`;
@@ -1141,6 +1159,11 @@ async function hydrateSession(sessionState) {
   state.meshMeta = sessionState.mesh_stats;
   state.hoverRegionId = -1;
   state.selectedRegionId = -1;
+  state.regions = sessionState.regions || [];
+  state.objectName = sessionState.object_name || '';
+  state.painterBackend = sessionState.painter_backend || '';
+  state.symmetryScore = sessionState.symmetry_score || 0;
+  state.canRecolorize = Boolean(sessionState.can_recolorize);
   state.undoStack = [];
   state.redoStack = [];
   updateUndoRedoButtons();
@@ -1161,6 +1184,7 @@ async function hydrateSession(sessionState) {
   el.metaWt.className = `spec-tag${st.is_watertight ? ' good' : ''}`;
 
   el.btnAutoPaint.disabled = false;
+  if (el.btnRecolorize) el.btnRecolorize.disabled = !state.canRecolorize;
   el.btnExport3mf.disabled = false;
   el.btnSaveProject.disabled = false;
   el.btnResetRaw.disabled = !state.hasPainted;
@@ -1168,9 +1192,15 @@ async function hydrateSession(sessionState) {
   syncColorSourceUI();
   setPaintMode(sessionState.paint_mode || (state.hasTexture ? 'texture' : 'ai'));
 
+  el.regionInfo.textContent = 'Click any triangle in Select mode or hover a detected part above to inspect and recolor.';
+  el.regionRecolorStrip.hidden = true;
+  el.regionRecolorStrip.innerHTML = '';
+  el.siglipBars.innerHTML = '';
+  renderPartsList();
+
   if (sessionState.optimize_params) {
     const op = sessionState.optimize_params;
-    el.sliderPurge.value = String(Math.round((op.slider ?? 0.5) * 100));
+    el.sliderPurge.value = String(Math.round((op.slider ?? 0.15) * 100));
     el.sliderPurgeVal.textContent = `${el.sliderPurge.value}%`;
     el.sliderLayerHeight.value = Number(op.layer_height_mm ?? 0.2).toFixed(2);
     el.layerHeightVal.textContent = `${el.sliderLayerHeight.value}mm`;
@@ -1409,7 +1439,7 @@ async function applyRackSize(count) {
 // GPU Auto-Paint + Live SSE Progress
 // ------------------------------------------------------------------
 
-async function startAutoPaint() {
+async function startAutoPaint(recolorizeOnly = false) {
   if (!state.sessionId) return;
   if (state.activeJobSource) {
     state.activeJobSource.close();
@@ -1418,12 +1448,15 @@ async function startAutoPaint() {
 
   pushUndoSnapshot();
   el.btnAutoPaint.disabled = true;
+  if (el.btnRecolorize) el.btnRecolorize.disabled = true;
   el.paintProgressWrap.hidden = false;
   el.paintProgressBar.style.width = '4%';
   el.paintStatusMsg.textContent =
     state.paintMode === 'texture'
       ? 'Starting CPU texture quantizer...'
-      : 'Starting SAM 2.1 + SigLIP pipeline...';
+      : (recolorizeOnly
+          ? 'Re-colorizing existing 3D parts...'
+          : 'Starting SAM 2.1 + AI painting pipeline...');
 
   try {
     const reqBody = {
@@ -1435,6 +1468,10 @@ async function startAutoPaint() {
       min_faces: parseInt(el.sliderMinFaces.value, 10),
       slider: parseInt(el.sliderPurge.value, 10) / 100.0,
       flush_grams_per_swap: parseFloat(el.sliderFlushGrams?.value || '0.45'),
+      matcher_backend: state.matcherBackend,
+      style_prompt: (el.paintStylePrompt?.value || '').trim(),
+      auto_symmetry: state.autoSymmetry,
+      recolorize_only: Boolean(recolorizeOnly),
     };
     const job = await fetchJson(`/api/session/${state.sessionId}/paint`, {
       method: 'POST',
@@ -1456,6 +1493,7 @@ async function startAutoPaint() {
         state.activeJobSource = null;
         await refreshSlotsAndState(Boolean(payload.geometry_changed));
         el.btnAutoPaint.disabled = false;
+        if (el.btnRecolorize) el.btnRecolorize.disabled = !state.canRecolorize;
         el.btnResetRaw.disabled = false;
         el.paintProgressWrap.hidden = true;
         const label = payload.mode === 'texture' ? 'Texture quantized' : 'Auto-Painted';
@@ -1465,6 +1503,7 @@ async function startAutoPaint() {
         es.close();
         state.activeJobSource = null;
         el.btnAutoPaint.disabled = false;
+        if (el.btnRecolorize) el.btnRecolorize.disabled = !state.canRecolorize;
         el.paintProgressWrap.hidden = true;
         showToast(`Auto-Paint error: ${payload.error || payload.message}`, true);
       }
@@ -1474,11 +1513,13 @@ async function startAutoPaint() {
       es.close();
       state.activeJobSource = null;
       el.btnAutoPaint.disabled = false;
+      if (el.btnRecolorize) el.btnRecolorize.disabled = !state.canRecolorize;
       el.paintProgressWrap.hidden = true;
       showToast('Paint progress stream disconnected.', true);
     };
   } catch (err) {
     el.btnAutoPaint.disabled = false;
+    if (el.btnRecolorize) el.btnRecolorize.disabled = !state.canRecolorize;
     el.paintProgressWrap.hidden = true;
     showToast(`Auto-Paint launch failed: ${err.message}`, true);
   }
@@ -1494,6 +1535,12 @@ async function refreshSlotsAndState(forceGeometry = false) {
   }
   state.hasPainted = Boolean(st.has_painted);
   state.meshMeta = st.mesh_stats;
+  state.regions = st.regions || [];
+  state.objectName = st.object_name || '';
+  state.painterBackend = st.painter_backend || '';
+  state.symmetryScore = st.symmetry_score || 0;
+  state.canRecolorize = Boolean(st.can_recolorize);
+  if (el.btnRecolorize) el.btnRecolorize.disabled = !state.canRecolorize;
 
   const ms = st.mesh_stats;
   if (ms) {
@@ -1515,6 +1562,7 @@ async function refreshSlotsAndState(forceGeometry = false) {
     state.faceRegions = new Int32Array(fsBuf, 8 + n * 4, n).slice();
     recolorGeometryFaces();
   }
+  renderPartsList();
   updateSwapStatsUI(st.swap_summary);
 }
 
@@ -1667,8 +1715,7 @@ async function mergeSpoolInto(fromSlot, toSlot) {
     }
     state.hasPainted = true;
     el.btnResetRaw.disabled = false;
-    recolorGeometryFaces();
-    updateSwapStatsUI(res.swap_summary);
+    await refreshSlotsAndState();
     showToast(`Merged ${amsBayLabel(fromSlot)} (${res.replaced_count.toLocaleString()} tris) into ${amsBayLabel(toSlot)}`);
   } catch (err) {
     showToast(`Merge failed: ${err.message}`, true);
@@ -1903,6 +1950,108 @@ async function applyHeightRangePaint() {
   }
 }
 
+async function overridePartSlot(regionId, slotIdx) {
+  if (!state.sessionId) return;
+  pushUndoSnapshot();
+  const res = await fetchJson(`/api/session/${state.sessionId}/override`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      region_id: regionId,
+      slot: slotIdx,
+      mirror_symmetry: state.autoSymmetry,
+    }),
+  });
+  await refreshSlotsAndState();
+  updateSwapStatsUI(res.swap_summary);
+}
+
+function renderPartsList() {
+  if (!el.partsList || !el.detectedObjectBanner) return;
+  const regs = state.regions || [];
+  if (!regs.length) {
+    el.detectedObjectBanner.hidden = true;
+    el.partsList.hidden = true;
+    el.partsList.innerHTML = '';
+    el.regionSummaryTag.textContent = '--';
+    return;
+  }
+
+  const objTitle = state.objectName ? state.objectName : 'Segmented Mesh';
+  const symNote = state.symmetryScore >= 0.85 ? ` · Sym ${Math.round(state.symmetryScore * 100)}%` : '';
+  el.detectedObjectBanner.textContent = `${objTitle} · ${regs.length} parts${symNote}`;
+  el.detectedObjectBanner.hidden = false;
+  el.regionSummaryTag.textContent = `${regs.length} parts`;
+
+  el.partsList.innerHTML = '';
+  el.partsList.hidden = false;
+
+  regs.forEach((reg) => {
+    const li = document.createElement('li');
+    li.className = `part-row${reg.region_id === state.selectedRegionId ? ' selected' : ''}`;
+
+    const slotObj = state.rack[reg.assigned_slot] || state.rack[0];
+    const partLabel = reg.part_name || `Region #${reg.region_id}`;
+
+    const selBtn = document.createElement('button');
+    selBtn.type = 'button';
+    selBtn.className = 'part-select-btn';
+    selBtn.innerHTML = `<span class="mini-dot" style="background:${slotObj ? slotObj.color_hex : '#888'}"></span><span>${partLabel}</span>`;
+    selBtn.addEventListener('click', async () => {
+      await inspectRegionById(reg.region_id);
+    });
+
+    const areaSpan = document.createElement('span');
+    areaSpan.className = 'part-area mono';
+    const pctVal = reg.area_pct != null ? `${Number(reg.area_pct).toFixed(0)}%` : `${Number(reg.area_mm2 || 0).toFixed(0)}`;
+    areaSpan.textContent = pctVal;
+
+    const baySelect = document.createElement('select');
+    baySelect.className = 'part-bay-select';
+    baySelect.setAttribute('aria-label', `Filament bay for ${partLabel}`);
+    state.rack.forEach((sp, idx) => {
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = amsBayLabel(idx);
+      if (idx === reg.assigned_slot) opt.selected = true;
+      baySelect.appendChild(opt);
+    });
+    baySelect.addEventListener('change', async () => {
+      const targetSlot = parseInt(baySelect.value, 10);
+      if (Number.isNaN(targetSlot)) return;
+      await overridePartSlot(reg.region_id, targetSlot);
+      if (state.selectedRegionId === reg.region_id) {
+        await inspectRegionById(reg.region_id);
+      }
+      showToast(`Assigned ${partLabel} to ${amsBayLabel(targetSlot)}`);
+    });
+
+    li.addEventListener('mouseenter', () => {
+      state.hoverRegionId = reg.region_id;
+      recolorGeometryFaces();
+    });
+    li.addEventListener('mouseleave', () => {
+      if (state.hoverRegionId === reg.region_id) {
+        state.hoverRegionId = -1;
+        recolorGeometryFaces();
+      }
+    });
+
+    li.append(selBtn, areaSpan, baySelect);
+    el.partsList.appendChild(li);
+  });
+}
+
+async function inspectRegionById(regionId) {
+  if (!state.faceRegions) return;
+  for (let f = 0; f < state.faceRegions.length; f += 1) {
+    if (state.faceRegions[f] === regionId) {
+      await inspectHitFace(f, false);
+      return;
+    }
+  }
+}
+
 async function inspectHitFace(faceIndex, altAssign = false) {
   if (!state.sessionId) return;
   try {
@@ -1910,7 +2059,7 @@ async function inspectHitFace(faceIndex, altAssign = false) {
     if (altAssign) {
       pushUndoSnapshot();
       const payload = info.region_id >= 0
-        ? { region_id: info.region_id, slot: state.brushSlot }
+        ? { region_id: info.region_id, slot: state.brushSlot, mirror_symmetry: state.autoSymmetry }
         : { face_indices: [faceIndex], slot: state.brushSlot };
       const res = await fetchJson(`/api/session/${state.sessionId}/override`, {
         method: 'POST',
@@ -1930,12 +2079,17 @@ async function inspectHitFace(faceIndex, altAssign = false) {
 function renderRegionInspector(info) {
   const slotObj = state.rack[info.assigned_slot] || state.rack[0];
   state.selectedRegionId = info.region_id >= 0 ? info.region_id : -1;
+  renderPartsList();
   recolorGeometryFaces();
-  const regText = info.region_id >= 0 ? `Region #${info.region_id}` : `Face #${info.face_index}`;
-  el.regionSummaryTag.textContent = regText;
+  const titleText = info.part_name ? info.part_name : (info.region_id >= 0 ? `Region #${info.region_id}` : `Face #${info.face_index}`);
+  const idBadge = info.region_id >= 0 ? `Region #${info.region_id}` : `Face #${info.face_index}`;
+  el.regionSummaryTag.textContent = info.part_name || idBadge;
+  const symBadge = info.symmetric_pair != null ? ` · Mirror #${info.symmetric_pair}` : '';
+  const reasonLine = info.reason ? `<br><span class="muted">${info.reason}</span>` : '';
   el.regionInfo.innerHTML = `
-    <strong>${regText}</strong> · <span class="mono">${info.face_count.toLocaleString()}</span> tris · <span class="mono">${info.area_mm2} mm&sup2;</span><br>
-    Bay <strong>${amsBayLabel(info.assigned_slot)}</strong> (${slotObj ? slotObj.name : 'Unknown'})
+    <strong>${titleText}</strong> (${idBadge}${symBadge})<br>
+    <span class="mono">${info.face_count.toLocaleString()}</span> tris · <span class="mono">${info.area_mm2} mm&sup2;</span> ·
+    Bay <strong>${amsBayLabel(info.assigned_slot)}</strong> (${slotObj ? slotObj.name : 'Unknown'})${reasonLine}
   `;
 
   el.regionRecolorStrip.innerHTML = '';
@@ -1948,7 +2102,7 @@ function renderRegionInspector(info) {
     btn.addEventListener('click', async () => {
       pushUndoSnapshot();
       const payload = info.region_id >= 0
-        ? { region_id: info.region_id, slot: idx }
+        ? { region_id: info.region_id, slot: idx, mirror_symmetry: state.autoSymmetry }
         : { face_indices: [info.face_index], slot: idx };
       await fetchJson(`/api/session/${state.sessionId}/override`, {
         method: 'POST',
@@ -2181,7 +2335,21 @@ function wireEvents() {
       el.viewPresetBtns.forEach((b) => b.classList.toggle('active', b === btn));
     });
   });
-  el.btnAutoPaint.addEventListener('click', startAutoPaint);
+  el.painterEngineBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.matcherBackend = btn.dataset.engine || 'auto';
+      el.painterEngineBtns.forEach((b) => b.classList.toggle('active', b === btn));
+    });
+  });
+  if (el.chkAutoSymmetry) {
+    el.chkAutoSymmetry.addEventListener('change', () => {
+      state.autoSymmetry = Boolean(el.chkAutoSymmetry.checked);
+    });
+  }
+  el.btnAutoPaint.addEventListener('click', () => startAutoPaint(false));
+  if (el.btnRecolorize) {
+    el.btnRecolorize.addEventListener('click', () => startAutoPaint(true));
+  }
 
   el.sliderPurge.addEventListener('input', () => {
     el.sliderPurgeVal.textContent = `${el.sliderPurge.value}%`;
@@ -2254,9 +2422,10 @@ function wireEvents() {
     if (!hit) {
       if (state.tool === 'select' && state.selectedRegionId >= 0) {
         state.selectedRegionId = -1;
+        renderPartsList();
         recolorGeometryFaces();
-        el.regionSummaryTag.textContent = '--';
-        el.regionInfo.textContent = 'Click any triangle in Select mode to inspect region telemetry and SigLIP scores.';
+        el.regionSummaryTag.textContent = state.regions.length ? `${state.regions.length} parts` : '--';
+        el.regionInfo.textContent = 'Click any triangle in Select mode or hover a detected part above to inspect and recolor.';
         el.regionRecolorStrip.hidden = true;
         el.siglipBars.innerHTML = '';
       }

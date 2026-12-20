@@ -175,16 +175,25 @@ def paint(
         4.0, "--min-island-area", min=0.0, help="Minimum surface area (mm^2) per color island."
     ),
     slider: float = typer.Option(
-        0.5, "--slider", min=0.0, max=1.0, help="Purge vs detail cleanup aggressiveness (0..1)."
+        0.15, "--slider", min=0.0, max=1.0, help="Purge vs detail cleanup aggressiveness (0..1)."
     ),
     views: int = typer.Option(
         16, "--views", min=4, max=32, help="Number of Fibonacci sphere viewpoints (AI mode)."
+    ),
+    engine: str = typer.Option(
+        "auto", "--engine", help="Semantic painter engine: auto, qwen_vl, or siglip."
+    ),
+    style: str = typer.Option(
+        "", "--style", help="Optional overall painting style hint for Qwen3-VL."
+    ),
+    symmetry: bool = typer.Option(
+        True, "--symmetry/--no-symmetry", help="Enforce bilateral mirror symmetry on segmented parts."
     ),
     preview: bool = typer.Option(
         False, "--preview", help="Save a shaded PNG preview next to the output .3mf."
     ),
 ) -> None:
-    """Paint a 3D mesh (CPU Texture Quantizer or GPU SAM 2.1 + SigLIP) and export a native .3mf."""
+    """Paint a 3D mesh (CPU Texture Quantizer or GPU SAM 2.1 + Qwen3-VL / SigLIP) and export a native .3mf."""
     if not input_mesh.exists():
         typer.secho(f"Input mesh not found: {input_mesh}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
@@ -255,6 +264,9 @@ def paint(
                 min_faces=min_island_faces,
                 min_area_mm2=min_island_area,
                 slider=slider,
+                matcher_backend=engine,  # type: ignore[arg-type]
+                style_prompt=style,
+                auto_symmetry=symmetry,
                 progress_cb=_on_progress,
             )
 
@@ -278,13 +290,16 @@ def paint(
         if out_bundle.stats.cleaned_faces != bundle.stats.cleaned_faces
         else ""
     )
+    obj_name = getattr(res.match_result, "object_name", "")
+    obj_label = f" | object={obj_name}" if obj_name else ""
+    backend_used = getattr(res.match_result, "backend_used", resolved_mode)
     typer.echo(
         f"Summary: [{resolved_mode}] {face_note}{opt.before_swaps} -> {opt.after_swaps} swaps "
         f"(-{opt.pct_saved:.1f}% purge waste) | "
         f"purge saved {opt.purge_grams_saved:.2f} g | "
         f"merged {opt.merged_island_count} islands | "
         f"{len(res.match_result.active_slots)}/{len(out_rack.slots)} spools active | "
-        f"{res.elapsed_s:.2f}s"
+        f"engine={backend_used}{obj_label} | {res.elapsed_s:.2f}s"
     )
     typer.echo(f"Saved 3MF: {out_path}")
 

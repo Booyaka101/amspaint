@@ -755,11 +755,15 @@ class SwapPlanner:
         eff_min_area = float(min_area_mm2) * (1.0 + 1.5 * slider)
         hidden_face_cap = max(eff_min_faces * 2, round(20 + 60 * slider))
         hidden_area_cap = max(eff_min_area * 2.5, 8.0 + 32.0 * slider)
-        # Keep semantic regions intact up to mid-slider, ramping area consolidation above 0.35.
+        # Preserve intentional small accent parts at low slider values; scale merge cap with slider.
         aggr = (max(0.0, (slider - 0.35) / 0.65)) ** 1.6
-        major_area_floor = max(eff_min_area, (0.03 + 0.18 * aggr) * self.total_area_mm2)
-        major_face_floor = max(eff_min_faces, 200, int((0.02 + 0.20 * aggr) * self.n_faces))
-        max_merge_area = (0.045 + 0.32 * aggr) * self.total_area_mm2
+        major_area_floor = max(eff_min_area, (0.006 + 0.024 * slider + 0.18 * aggr) * self.total_area_mm2)
+        major_face_floor = max(
+            eff_min_faces,
+            round(40 + 160 * slider + 160 * aggr),
+            int((0.005 + 0.015 * slider + 0.20 * aggr) * self.n_faces),
+        )
+        max_merge_area = (0.004 + 0.030 * slider + 0.30 * aggr) * self.total_area_mm2
 
         def is_threshold_candidate(r: int) -> bool:
             if alive_count <= 1 or not alive[r] or root_slot[r] < 0 or not rag_adj[r]:

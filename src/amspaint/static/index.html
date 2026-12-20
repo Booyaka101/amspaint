@@ -13,7 +13,7 @@
       }
     }
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=6">
+  <link rel="stylesheet" href="/static/styles.css?v=7">
 </head>
 <body>
   <div class="studio-shell">
@@ -270,7 +270,7 @@
         <details class="panel-section" open>
           <summary>
             <span>Auto-Paint</span>
-            <span id="autopaint-meta" class="summary-meta">GPU · AI Clay</span>
+            <span id="autopaint-meta" class="summary-meta">Qwen3-VL</span>
           </summary>
           <div class="panel-body">
             <div class="field-row">
@@ -283,6 +283,14 @@
 
             <div id="ai-mode-opts" class="mode-opts">
               <div class="field-row">
+                <span class="field-label">Painter Engine</span>
+                <div class="seg-group" id="painter-engine-group">
+                  <button class="seg-btn active" data-engine="auto" type="button" title="Holistic Qwen3-VL Set-of-Mark reasoning with part names">Qwen3-VL</button>
+                  <button class="seg-btn" data-engine="siglip" type="button" title="Fast SigLIP crop scoring fallback">SigLIP</button>
+                </div>
+              </div>
+
+              <div class="field-row">
                 <span class="field-label">Multi-View Quality</span>
                 <div class="seg-group" id="view-preset-group">
                   <button class="seg-btn" data-views="8" type="button">Fast 8</button>
@@ -290,6 +298,15 @@
                   <button class="seg-btn" data-views="24" type="button">Hi 24</button>
                 </div>
               </div>
+
+              <div class="field-row">
+                <label class="switch-row" for="chk-auto-symmetry">
+                  <span class="field-label">Symmetry Lock (Auto Mirror)</span>
+                  <input id="chk-auto-symmetry" type="checkbox" switch checked>
+                </label>
+              </div>
+
+              <input id="paint-style-prompt" class="style-prompt-input" type="text" placeholder="Optional style (e.g. classic red tugboat)" aria-label="Optional overall style hint">
             </div>
 
             <div id="texture-mode-opts" class="mode-opts" hidden>
@@ -300,9 +317,14 @@
               <div id="texture-source-note" class="tex-note">CPU CIEDE2000 matching · no GPU required</div>
             </div>
 
-            <button id="btn-auto-paint" class="btn-primary full-width" type="button" disabled>
-              Auto-Paint Mesh
-            </button>
+            <div class="paint-action-row">
+              <button id="btn-auto-paint" class="btn-primary" type="button" disabled>
+                Auto-Paint Mesh
+              </button>
+              <button id="btn-recolorize" class="btn-secondary" type="button" disabled title="Re-assign colors cleanly using existing 3D parts (~6s)">
+                Re-Colorize
+              </button>
+            </div>
 
             <div id="paint-progress-wrap" class="progress-wrap" hidden>
               <div class="progress-track">
@@ -346,9 +368,9 @@
             <label class="slider-field">
               <div class="slider-top">
                 <span>Purge vs Detail</span>
-                <span id="slider-purge-val" class="mono">50%</span>
+                <span id="slider-purge-val" class="mono">15%</span>
               </div>
-              <input id="slider-purge" type="range" min="0" max="100" step="1" value="50">
+              <input id="slider-purge" type="range" min="0" max="100" step="1" value="15">
               <div class="slider-ends">
                 <span>Full Detail</span>
                 <span>Min Purge</span>
@@ -395,14 +417,16 @@
           </div>
         </details>
 
-        <!-- Region Inspector Section -->
+        <!-- Parts & Region Inspector Section -->
         <details class="panel-section" open>
           <summary>
-            <span>Region Inspector</span>
+            <span>Parts &amp; Inspector</span>
             <span id="region-summary-tag" class="summary-meta mono">--</span>
           </summary>
           <div class="panel-body">
-            <div id="region-info" class="region-info">Click any triangle in Select mode to inspect region telemetry and SigLIP scores.</div>
+            <div id="detected-object-banner" class="detected-banner" hidden></div>
+            <ul id="parts-list" class="parts-list" hidden aria-label="Detected 3D parts"></ul>
+            <div id="region-info" class="region-info">Click any triangle in Select mode or hover a detected part above to inspect and recolor.</div>
             <div id="region-recolor-strip" class="recolor-strip" hidden></div>
             <div id="siglip-bars" class="siglip-bars"></div>
           </div>
@@ -431,6 +455,6 @@
   <!-- Toast Stack -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=6"></script>
+  <script type="module" src="/static/app.js?v=7"></script>
 </body>
 </html>

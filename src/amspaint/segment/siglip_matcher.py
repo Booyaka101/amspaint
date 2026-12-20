@@ -49,13 +49,16 @@ class MatchConfig:
 
 @dataclass(slots=True)
 class MatchResult:
-    """Per-region and per-face spool assignments with full SigLIP confidence breakdown."""
+    """Per-region and per-face spool assignments with semantic names and confidence scores."""
 
     face_slots: np.ndarray  # (F,) int32, 0..K-1
     region_slots: dict[int, int]  # region_id -> slot
     region_scores: dict[int, dict[int, float]]  # region_id -> {slot: confidence}
     region_reasons: dict[int, str]  # region_id -> assignment reason
     active_slots: list[int] = field(default_factory=list)
+    region_names: dict[int, str] = field(default_factory=dict)
+    object_name: str = ""
+    backend_used: str = "siglip"
 
 
 def _build_region_crop(

@@ -30,13 +30,17 @@ def _fake_execute_paint_pipeline(
     min_area_mm2=4.0,
     slider=0.5,
     flush_grams_per_swap=0.45,
+    matcher_backend="auto",
+    style_prompt="",
+    auto_symmetry=True,
+    existing_segmentation=None,
     progress_cb=None,
 ) -> server_mod.PaintPipelineResult:
     """Fast deterministic mock for CPU API tests without GPU inference."""
     if progress_cb:
         progress_cb("render", 0.1, "Mock render")
         progress_cb("sam", 0.5, "Mock SAM")
-        progress_cb("siglip", 0.8, "Mock SigLIP")
+        progress_cb("siglip", 0.8, "Mock VLM")
 
     mesh = bundle.full_mesh
     cz = mesh.triangles_center[:, 2]
@@ -46,19 +50,27 @@ def _fake_execute_paint_pipeline(
     # Inject small noisy slot-2 islands so island cleanup produces measurable swap savings
     raw_slots[::90] = min(2, len(rack.slots) - 1)
 
-    regions = compute_region_metadata(bundle.proxy_mesh, [], face_regions[: len(bundle.proxy_mesh.faces)], 2)
-    seg = SegmentationResult(
-        face_regions=face_regions[: len(bundle.proxy_mesh.faces)],
-        num_regions=2,
-        regions=regions,
-        view_label_maps=[],
-    )
+    if existing_segmentation is not None:
+        seg = existing_segmentation
+    else:
+        regions = compute_region_metadata(bundle.proxy_mesh, [], face_regions[: len(bundle.proxy_mesh.faces)], 2)
+        seg = SegmentationResult(
+            face_regions=face_regions[: len(bundle.proxy_mesh.faces)],
+            num_regions=2,
+            regions=regions,
+            view_label_maps=[],
+            symmetric_pairs=[],
+            symmetry_score=0.92 if auto_symmetry else 0.0,
+        )
     match_res = MatchResult(
         face_slots=raw_slots,
         region_slots={0: 0, 1: 1},
         region_scores={0: {0: 0.91, 1: 0.12}, 1: {0: 0.14, 1: 0.88}},
-        region_reasons={0: "siglip", 1: "siglip"},
+        region_reasons={0: "qwen3-vl: lower base", 1: "qwen3-vl: top cap"},
         active_slots=[0, 1],
+        region_names={0: "lower base", 1: "top cap"},
+        object_name="test widget",
+        backend_used="siglip" if matcher_backend == "siglip" else "qwen_vl",
     )
     planner = SwapPlanner(
         vertices=np.asarray(mesh.vertices, dtype=np.float64),
@@ -151,14 +163,35 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
         time.sleep(0.05)
     assert job_data["status"] == "done"
 
-    # Binary face_slots + inspect_face
+    # Binary face_slots + named region state + fast recolorize check + inspect_face
     fs_resp = client.get(f"/api/session/{sid}/face_slots")
     assert fs_resp.status_code == 200
     fs_hdr = np.frombuffer(fs_resp.content[:8], dtype=np.int32)
     assert int(fs_hdr[0]) == n_faces
 
+    painted_state = client.get(f"/api/session/{sid}/state").json()
+    assert painted_state["can_recolorize"] is True
+    assert painted_state["object_name"] == "test widget"
+    assert painted_state["painter_backend"] == "qwen_vl"
+    assert any(r.get("part_name") == "lower base" for r in painted_state["regions"])
+    assert all(0.0 <= r.get("area_pct", 0.0) <= 100.0 for r in painted_state["regions"])
+
+    recolor_resp = client.post(
+        f"/api/session/{sid}/paint",
+        json={"num_views": 8, "recolorize_only": True, "style_prompt": "bright matte"},
+    )
+    assert recolor_resp.status_code == 200
+    rc_job_id = recolor_resp.json()["job_id"]
+    for _ in range(40):
+        rc_job = client.get(f"/api/job/{rc_job_id}").json()
+        if rc_job["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert rc_job["status"] == "done"
+
     insp = client.get(f"/api/session/{sid}/inspect_face/0").json()
     assert insp["region_id"] in (0, 1)
+    assert insp["part_name"] in ("lower base", "top cap")
     assert insp["scores"] is not None
 
     # 5. Live island-slider re-optimization

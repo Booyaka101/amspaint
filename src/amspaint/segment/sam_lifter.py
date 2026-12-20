@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import igraph as ig
@@ -46,6 +46,11 @@ class SamLifterConfig:
     smoothness_lambda: float = 2.0
     leiden_resolution: float = 1.0
     repartition_sweeps: int = 1
+    auto_symmetry: bool = True
+    consolidate_regions: bool = True
+    max_regions: int = 16
+    smooth_merge_crease_ratio: float = 0.12
+    min_region_area_ratio: float = 0.0025
     device: str | None = None
 
 
@@ -70,6 +75,8 @@ class SegmentationResult:
     num_regions: int
     regions: list[RegionInfo]
     view_label_maps: list[np.ndarray]  # per-view (H, W) int32 merged 2D masks
+    symmetric_pairs: list[tuple[int, int]] = field(default_factory=list)
+    symmetry_score: float = 0.0
 
 
 def _sample_foreground_points(
@@ -344,12 +351,207 @@ def _lift_labels_from_views(
     return face_labels
 
 
+def detect_bilateral_symmetry(
+    mesh: trimesh.Trimesh,
+    *,
+    min_score: float = 0.85,
+    dist_tol_ratio: float = 0.03,
+    normal_dot_min: float = 0.65,
+) -> tuple[np.ndarray | None, float]:
+    """Detect bilateral reflection symmetry across world X/Y or horizontal PCA planes.
+
+    Returns ``(mirror_face_indices, best_score)`` when ``best_score >= min_score``,
+    otherwise ``(None, best_score)``.
+    """
+    num_faces = len(mesh.faces)
+    if num_faces < 4:
+        return None, 0.0
+
+    centers = np.asarray(mesh.triangles_center, dtype=np.float64)
+    normals = np.asarray(mesh.face_normals, dtype=np.float64)
+    areas = np.maximum(np.asarray(mesh.area_faces, dtype=np.float64), 1e-12)
+    bmin = centers.min(axis=0)
+    bmax = centers.max(axis=0)
+    diag = float(np.linalg.norm(bmax - bmin))
+    if diag <= 1e-12:
+        return None, 0.0
+
+    b_mid = 0.5 * (bmin + bmax)
+    w_mean = (centers * areas[:, None]).sum(axis=0) / max(float(areas.sum()), 1e-12)
+
+    candidates: list[tuple[np.ndarray, np.ndarray]] = [
+        (np.array([1.0, 0.0, 0.0], dtype=np.float64), b_mid),
+        (np.array([0.0, 1.0, 0.0], dtype=np.float64), b_mid),
+    ]
+    try:
+        cov = np.cov((centers - w_mean).T, aweights=areas)
+        _, eigvecs = np.linalg.eigh(cov)
+        for i in range(3):
+            axis_n = eigvecs[:, i]
+            # Restrict to horizontal-ish planes so up/down geometry is never mirrored
+            if abs(float(axis_n[2])) < 0.35:
+                candidates.append((axis_n, w_mean))
+                candidates.append((axis_n, b_mid))
+    except Exception:
+        pass
+
+    tree = cKDTree(centers)
+    tol = dist_tol_ratio * diag
+    best_score = 0.0
+    best_mirror: np.ndarray | None = None
+
+    for raw_n, origin in candidates:
+        n_len = float(np.linalg.norm(raw_n))
+        if n_len <= 1e-12:
+            continue
+        axis_n = raw_n / n_len
+        rel = centers - origin[None, :]
+        reflected = centers - 2.0 * ((rel @ axis_n)[:, None] * axis_n[None, :])
+        dists, idx = tree.query(reflected, k=1, workers=-1)
+        ref_normals = normals - 2.0 * ((normals @ axis_n)[:, None] * axis_n[None, :])
+        ndot = np.sum(ref_normals * normals[idx], axis=1)
+        score = float(np.mean((dists < tol) & (ndot > normal_dot_min)))
+        if score > best_score:
+            best_score = score
+            best_mirror = idx.astype(np.int32)
+
+    if best_score >= min_score and best_mirror is not None:
+        return best_mirror, best_score
+    return None, best_score
+
+
+def clean_and_consolidate_regions(
+    mesh: trimesh.Trimesh,
+    face_regions: np.ndarray,
+    *,
+    max_regions: int = 16,
+    smooth_merge_crease_ratio: float = 0.12,
+    min_region_area_ratio: float = 0.0025,
+) -> np.ndarray:
+    """Merge smooth convex SAM view-stitch splits while preserving CAD creases and concave valleys."""
+    fr = np.asarray(face_regions, dtype=np.int32).copy()
+    adj = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    total_area = max(float(areas.sum()), 1e-8)
+
+    if len(adj) > 0:
+        ang = np.asarray(mesh.face_adjacency_angles, dtype=np.float64)
+        convex = np.asarray(mesh.face_adjacency_convex, dtype=bool)
+        deg = np.rad2deg(ang)
+        is_crease = (deg >= 25.0) | ((~convex) & (deg >= 4.0))
+
+        # Pass 1: Merge pairs separated mostly by smooth convex triangles (stop before <3 regions)
+        for _ in range(24):
+            if len(np.unique(fr)) <= 2:
+                break
+            u_r = fr[adj[:, 0]]
+            v_r = fr[adj[:, 1]]
+            diff = u_r != v_r
+            if not np.any(diff):
+                break
+            pair_total: dict[tuple[int, int], int] = {}
+            pair_crease: dict[tuple[int, int], int] = {}
+            for ur, vr, cr in zip(u_r[diff].tolist(), v_r[diff].tolist(), is_crease[diff].tolist()):
+                key = (ur, vr) if ur < vr else (vr, ur)
+                pair_total[key] = pair_total.get(key, 0) + 1
+                if cr:
+                    pair_crease[key] = pair_crease.get(key, 0) + 1
+            best_pair: tuple[int, int] | None = None
+            best_ratio = float(smooth_merge_crease_ratio)
+            for key, tot in pair_total.items():
+                if tot < 8:
+                    continue
+                cr_ratio = pair_crease.get(key, 0) / float(tot)
+                if cr_ratio < best_ratio:
+                    best_ratio = cr_ratio
+                    best_pair = key
+            if best_pair is None:
+                break
+            a, b = best_pair
+            fr[fr == b] = a
+
+        # Pass 2: Merge tiny speckles or over-split excess into the lowest-dihedral adjacent neighbor
+        while True:
+            uniq = np.unique(fr)
+            if len(uniq) <= 4:
+                break
+            reg_areas = {r: float(areas[fr == r].sum()) for r in uniq.tolist()}
+            smallest = min(reg_areas, key=lambda r: reg_areas[r])
+            if reg_areas[smallest] >= min_region_area_ratio * total_area and len(uniq) <= max_regions:
+                break
+            m_u = fr[adj[:, 0]] == smallest
+            m_v = fr[adj[:, 1]] == smallest
+            nbrs = np.concatenate([fr[adj[m_u, 1]], fr[adj[m_v, 0]]])
+            angs = np.concatenate([ang[m_u], ang[m_v]])
+            keep = nbrs != smallest
+            if not np.any(keep):
+                break
+            nb_ids = nbrs[keep]
+            nb_angs = angs[keep]
+            best_nb = min(set(nb_ids.tolist()), key=lambda nb: float(nb_angs[nb_ids == nb].mean()))
+            fr[fr == smallest] = best_nb
+
+    uniq = np.unique(fr)
+    order = sorted(uniq.tolist(), key=lambda r: float(areas[fr == r].sum()), reverse=True)
+    out = np.empty_like(fr)
+    for new_id, old_id in enumerate(order):
+        out[fr == old_id] = new_id
+    return out
+
+
+def _find_symmetric_pairs(
+    face_regions: np.ndarray,
+    num_regions: int,
+    mirror_idx: np.ndarray | None,
+) -> list[tuple[int, int]]:
+    if mirror_idx is None or num_regions <= 1:
+        return []
+    pairs: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    for rid in range(num_regions):
+        if rid in seen:
+            continue
+        mf = face_regions[mirror_idx[face_regions == rid]]
+        if len(mf) == 0:
+            continue
+        top_m, top_cnt = Counter(mf.tolist()).most_common(1)[0]
+        if top_m != rid and top_cnt >= 0.65 * len(mf):
+            a, b = (rid, top_m) if rid < top_m else (top_m, rid)
+            pairs.append((a, b))
+            seen.add(a)
+            seen.add(b)
+    return pairs
+
+
+def _reconcile_mirror_labels(
+    labels: np.ndarray,
+    mirror_idx: np.ndarray,
+    face_areas: np.ndarray,
+    min_part_area: float,
+) -> np.ndarray:
+    """Propagate unilateral real parts across mirror planes while dropping tiny noise."""
+    uniq = np.unique(labels)
+    area_map = {int(u): float(face_areas[labels == u].sum()) for u in uniq.tolist()}
+    l_mir = labels[mirror_idx]
+    dis = labels != l_mir
+    if not np.any(dis):
+        return labels
+    a_self = np.array([area_map[int(x)] for x in labels], dtype=np.float64)
+    a_mir = np.array([area_map[int(x)] for x in l_mir], dtype=np.float64)
+    both_real = (a_self >= min_part_area) & (a_mir >= min_part_area)
+    take_specific = both_real & ((a_mir < a_self) | ((a_mir == a_self) & (l_mir < labels)))
+    take_dominant = (~both_real) & ((a_mir > a_self) | ((a_mir == a_self) & (l_mir < labels)))
+    return np.where(dis & (take_specific | take_dominant), l_mir, labels)
+
+
 def _refine_and_smooth_regions(
     mesh: trimesh.Trimesh,
     face_labels: np.ndarray,
     config: SamLifterConfig,
+    *,
+    mirror_idx: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Remove small islands, fill unlabeled holes, split disconnected components, and min-cut smooth."""
+    """Remove small islands, unify symmetry pairs, fill holes, min-cut smooth, and consolidate."""
     num_faces = len(mesh.faces)
     labels = face_labels.astype(np.int32, copy=True)
     adj = np.asarray(mesh.face_adjacency, dtype=np.int64)
@@ -375,6 +577,33 @@ def _refine_and_smooth_regions(
         for c, cnt, area in zip(comp_faces, counts, areas):
             if cnt < min_count and area < min_area:
                 labels[c] = 0
+
+    # 1b. Unify mutually mirrored raw SAM labels and recover single-sided misses
+    if mirror_idx is not None:
+        valid = (labels > 0) & (labels[mirror_idx] > 0)
+        if np.any(valid):
+            u_l = labels[valid]
+            v_l = labels[mirror_idx[valid]]
+            pair_cnt = Counter(zip(u_l.tolist(), v_l.tolist()))
+            lbl_cnt = Counter(u_l.tolist())
+            max_lbl = int(labels.max()) + 1
+            m_edges = [
+                (l1, l2)
+                for (l1, l2), cnt in pair_cnt.items()
+                if l1 < l2 and cnt / max(lbl_cnt[l1], 1) > 0.25 and cnt / max(lbl_cnt[l2], 1) > 0.25
+            ]
+            if m_edges:
+                mg = ig.Graph(n=max_lbl, edges=m_edges, directed=False)
+                remap = np.arange(max_lbl, dtype=np.int32)
+                for comp in mg.connected_components():
+                    if len(comp) > 1:
+                        cmin = min(comp)
+                        for item in comp:
+                            remap[item] = cmin
+                labels = remap[labels]
+        only_m = (labels == 0) & (labels[mirror_idx] > 0)
+        if np.any(only_m):
+            labels[only_m] = labels[mirror_idx[only_m]]
 
     # 2. Iterative neighbor majority-vote fill for unlabeled (0) faces
     src = adj[:, 0]
@@ -410,24 +639,46 @@ def _refine_and_smooth_regions(
     elif np.all(labels == 0):
         labels[:] = 1
 
-    # 3. Split disconnected components into distinct contiguous region IDs (0..R-1)
-    labels = _split_disconnected_components(num_faces, adj, labels)
+    min_part_area = max(float(config.min_region_area_ratio), 0.004) * max(float(face_areas.sum()), 1e-8)
+    if mirror_idx is not None:
+        labels = _reconcile_mirror_labels(labels, mirror_idx, face_areas, min_part_area)
 
-    # 4. Fast vectorized igraph alpha-expansion min-cut boundary snapping onto geometric creases
+    # 3. CAD-crease and concave-valley weighted alpha-expansion min-cut BEFORE component split
     if config.repartition_sweeps > 0 and config.smoothness_lambda > 0.0:
         angles = np.asarray(mesh.face_adjacency_angles, dtype=np.float64)
-        smooth_caps = np.maximum(
-            1e-4,
-            float(config.smoothness_lambda) * np.exp(-angles / 0.25),
-        )
+        convex = np.asarray(mesh.face_adjacency_convex, dtype=bool)
+        deg = np.rad2deg(angles)
+        base_caps = float(config.smoothness_lambda) * np.exp(-angles / 0.28)
+        base_caps = np.where(deg >= 25.0, base_caps * 0.08, base_caps)
+        base_caps = np.where((~convex) & (deg >= 3.5), base_caps * 0.18, base_caps)
+        base_caps = np.where(convex & (deg < 15.0), base_caps * 2.2, base_caps)
+        smooth_caps = np.maximum(1e-4, base_caps)
+
+        _, inv = np.unique(labels, return_inverse=True)
         labels = _alpha_expansion_igraph(
             num_faces=num_faces,
             adj=adj,
             smooth_caps=smooth_caps,
-            labels=labels,
+            labels=inv.astype(np.int32),
             sweeps=config.repartition_sweeps,
         )
-        labels = _split_disconnected_components(num_faces, adj, labels)
+
+    # Reconcile residual left/right disagreements before splitting connected appendages
+    if mirror_idx is not None:
+        labels = _reconcile_mirror_labels(labels, mirror_idx, face_areas, min_part_area)
+
+    # 4. Split disconnected components into distinct contiguous region IDs (0..R-1)
+    labels = _split_disconnected_components(num_faces, adj, labels)
+
+    # 5. Consolidate smooth convex view-stitch boundaries and tiny islands
+    if config.consolidate_regions:
+        labels = clean_and_consolidate_regions(
+            mesh,
+            labels,
+            max_regions=config.max_regions,
+            smooth_merge_crease_ratio=config.smooth_merge_crease_ratio,
+            min_region_area_ratio=config.min_region_area_ratio,
+        )
 
     return labels
 
@@ -675,9 +926,19 @@ class Sam2MeshLifter(BaseVisionModel):
         _emit(progress_cb, "sam2_lift", 0.78, "Lifting 2D masks via cross-view Leiden clustering...")
         raw_face_labels = _lift_labels_from_views(views, view_label_maps, num_faces, cfg)
 
-        _emit(progress_cb, "sam2_smooth", 0.90, "Refining 3D components and snapping boundaries...")
-        face_regions = _refine_and_smooth_regions(mesh, raw_face_labels, cfg)
+        mirror_idx: np.ndarray | None = None
+        sym_score = 0.0
+        if cfg.auto_symmetry:
+            _emit(progress_cb, "sam2_smooth", 0.86, "Detecting bilateral symmetry and anatomical seams...")
+            mirror_idx, sym_score = detect_bilateral_symmetry(mesh)
+        else:
+            _emit(progress_cb, "sam2_smooth", 0.86, "Refining 3D components and snapping boundaries...")
+
+        face_regions = _refine_and_smooth_regions(
+            mesh, raw_face_labels, cfg, mirror_idx=mirror_idx
+        )
         num_regions = int(face_regions.max()) + 1 if len(face_regions) > 0 else 0
+        sym_pairs = _find_symmetric_pairs(face_regions, num_regions, mirror_idx)
 
         regions = compute_region_metadata(
             mesh, views, face_regions, num_regions, norm_scale=norm_scale
@@ -686,7 +947,8 @@ class Sam2MeshLifter(BaseVisionModel):
             progress_cb,
             "sam2_done",
             1.0,
-            f"Segmented {num_regions} contiguous 3D regions across {num_faces:,} faces.",
+            f"Segmented {num_regions} 3D parts across {num_faces:,} faces"
+            + (f" ({len(sym_pairs)} symmetric pairs)." if sym_pairs else "."),
         )
 
         return SegmentationResult(
@@ -694,6 +956,8 @@ class Sam2MeshLifter(BaseVisionModel):
             num_regions=num_regions,
             regions=regions,
             view_label_maps=view_label_maps,
+            symmetric_pairs=sym_pairs,
+            symmetry_score=round(sym_score, 4),
         )
 
 
