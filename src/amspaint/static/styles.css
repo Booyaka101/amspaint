@@ -170,6 +170,16 @@ textarea {
   border-color: rgba(0, 174, 66, 0.45);
 }
 
+.spec-tag.tex {
+  color: #5bc0ff;
+  border-color: rgba(91, 192, 255, 0.45);
+  background: rgba(0, 134, 214, 0.14);
+}
+
+.spec-tag[hidden] {
+  display: none;
+}
+
 /* Buttons */
 
 button {
@@ -926,6 +936,53 @@ button:disabled {
   background: var(--bg-surface);
   color: var(--text);
   box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.seg-btn:disabled {
+  opacity: 0.36;
+  cursor: not-allowed;
+}
+
+.btn-auto-spools {
+  width: 100%;
+  height: 25px;
+  font-size: 11px;
+  border-color: rgba(91, 192, 255, 0.35);
+  color: #c9e8ff;
+}
+
+.btn-auto-spools:hover:not(:disabled) {
+  background: rgba(0, 134, 214, 0.22);
+  border-color: rgba(91, 192, 255, 0.6);
+  color: #ffffff;
+}
+
+.mode-opts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mode-opts[hidden] {
+  display: none;
+}
+
+.tex-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.tex-check input[type="checkbox"] {
+  accent-color: var(--accent);
+}
+
+.tex-note {
+  font-size: 10px;
+  color: var(--text-dim);
 }
 
 .spool-list {

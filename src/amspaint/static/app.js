@@ -19,6 +19,10 @@ const state = {
   fillAngleDeg: 30,
   fillSameColor: false,
   numViews: 16,
+  hasTexture: false,
+  colorSourceKind: 'none',
+  paintMode: 'ai', // 'ai' | 'texture'
+  subdivideEdges: true,
   wireframe: false,
   turntable: false,
   showPlate: true,
@@ -69,6 +73,7 @@ const el = {
   metaFaces: document.getElementById('meta-faces'),
   metaDims: document.getElementById('meta-dims'),
   metaWt: document.getElementById('meta-wt'),
+  metaColorSrc: document.getElementById('meta-color-src'),
   viewportArea: document.getElementById('viewport-area'),
   canvas: document.getElementById('viewport-canvas'),
   dragOverlay: document.getElementById('drag-overlay'),
@@ -107,7 +112,15 @@ const el = {
   rackPresetName: document.getElementById('rack-preset-name'),
   btnSaveRack: document.getElementById('btn-save-rack'),
   rackSavedList: document.getElementById('rack-saved-list'),
+  btnAutoSpools: document.getElementById('btn-auto-spools'),
   spoolList: document.getElementById('spool-list'),
+  autopaintMeta: document.getElementById('autopaint-meta'),
+  paintModeBtns: document.querySelectorAll('#paint-mode-group .seg-btn'),
+  btnModeTexture: document.getElementById('btn-mode-texture'),
+  aiModeOpts: document.getElementById('ai-mode-opts'),
+  textureModeOpts: document.getElementById('texture-mode-opts'),
+  chkSubdivideEdges: document.getElementById('chk-subdivide-edges'),
+  textureSourceNote: document.getElementById('texture-source-note'),
   viewPresetBtns: document.querySelectorAll('#view-preset-group .seg-btn'),
   btnAutoPaint: document.getElementById('btn-auto-paint'),
   paintProgressWrap: document.getElementById('paint-progress-wrap'),
@@ -562,7 +575,7 @@ function computeCreaseSmoothNormals(triPositions, triNormals, angleDeg = 42.0) {
   return outNormals;
 }
 
-function buildGeometryFromBinary(buf) {
+function buildGeometryFromBinary(buf, { preserveCamera = false } = {}) {
   const hdr = new Int32Array(buf, 0, 4);
   const nVerts = hdr[0];
   const nFaces = hdr[1];
@@ -701,7 +714,9 @@ function buildGeometryFromBinary(buf) {
 
   recolorGeometryFaces();
   resetClipToTop();
-  fitCameraView('iso');
+  if (!preserveCamera) {
+    fitCameraView('iso');
+  }
   updateHeightBandVisual();
 }
 
@@ -1044,9 +1059,81 @@ async function loadEnvironmentAndCatalog() {
   }
 }
 
+function formatColorSourceLabel(kind) {
+  if (kind === 'uv_texture') return 'UV Texture';
+  if (kind === 'vertex_color') return 'Vertex Color';
+  if (kind === 'face_color') return 'Face Color';
+  return '';
+}
+
+function setPaintMode(mode) {
+  const resolved = mode === 'texture' && state.hasTexture ? 'texture' : 'ai';
+  state.paintMode = resolved;
+  el.paintModeBtns.forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === resolved);
+  });
+  if (el.aiModeOpts) el.aiModeOpts.hidden = resolved !== 'ai';
+  if (el.textureModeOpts) el.textureModeOpts.hidden = resolved !== 'texture';
+  if (el.autopaintMeta) {
+    el.autopaintMeta.textContent = resolved === 'texture' ? 'CPU · Texture' : 'GPU · AI Clay';
+  }
+  if (el.btnAutoPaint) {
+    el.btnAutoPaint.textContent = resolved === 'texture' ? 'Quantize Texture' : 'Auto-Paint Mesh';
+  }
+}
+
+function syncColorSourceUI() {
+  const label = formatColorSourceLabel(state.colorSourceKind);
+  if (el.metaColorSrc) {
+    el.metaColorSrc.hidden = !state.hasTexture;
+    el.metaColorSrc.textContent = label || 'Colored';
+  }
+  if (el.btnModeTexture) {
+    el.btnModeTexture.disabled = !state.hasTexture;
+    el.btnModeTexture.title = state.hasTexture
+      ? `Quantize ${label} directly onto AMS filaments (CPU, no GPU required)`
+      : 'Load a textured .glb/.gltf/.obj or vertex-colored .ply to enable Texture Quantize';
+  }
+  if (el.btnAutoSpools) {
+    el.btnAutoSpools.disabled = !state.hasTexture || !state.sessionId;
+  }
+  if (el.textureSourceNote) {
+    el.textureSourceNote.textContent = state.hasTexture
+      ? `Source: ${label} · CPU CIEDE2000 matching`
+      : 'CPU CIEDE2000 matching · no GPU required';
+  }
+}
+
+async function autoPickSpoolsFromTexture() {
+  if (!state.sessionId || !state.hasTexture) return;
+  el.btnAutoSpools.disabled = true;
+  try {
+    setStatusHint(`Auto-picking ${state.rack.length} Bambu spools from ${formatColorSourceLabel(state.colorSourceKind)}...`);
+    const data = await fetchJson(`/api/session/${state.sessionId}/auto_spools`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ num_spools: state.rack.length }),
+    });
+    if (data.rack && Array.isArray(data.rack.slots)) {
+      state.rack = data.rack.slots;
+      if (state.brushSlot >= state.rack.length) state.brushSlot = 0;
+      renderSpoolRack();
+      recolorGeometryFaces();
+      showToast(`Auto-picked ${state.rack.length} Bambu spools from ${formatColorSourceLabel(data.color_source_kind)}`);
+      setStatusHint(`Auto-picked ${state.rack.length} spools via Lab k-means++`);
+    }
+  } catch (err) {
+    showToast(`Auto-Pick Spools failed: ${err.message}`, true);
+  } finally {
+    el.btnAutoSpools.disabled = !state.hasTexture;
+  }
+}
+
 async function hydrateSession(sessionState) {
   state.sessionId = sessionState.session_id;
   state.hasPainted = Boolean(sessionState.has_painted);
+  state.hasTexture = Boolean(sessionState.has_texture);
+  state.colorSourceKind = sessionState.color_source_kind || 'none';
   state.meshMeta = sessionState.mesh_stats;
   state.hoverRegionId = -1;
   state.selectedRegionId = -1;
@@ -1073,6 +1160,9 @@ async function hydrateSession(sessionState) {
   el.btnExport3mf.disabled = false;
   el.btnSaveProject.disabled = false;
   el.btnResetRaw.disabled = !state.hasPainted;
+
+  syncColorSourceUI();
+  setPaintMode(sessionState.paint_mode || (state.hasTexture ? 'texture' : 'ai'));
 
   if (sessionState.optimize_params) {
     const op = sessionState.optimize_params;
@@ -1326,11 +1416,16 @@ async function startAutoPaint() {
   el.btnAutoPaint.disabled = true;
   el.paintProgressWrap.hidden = false;
   el.paintProgressBar.style.width = '4%';
-  el.paintStatusMsg.textContent = 'Starting SAM 2.1 + SigLIP pipeline...';
+  el.paintStatusMsg.textContent =
+    state.paintMode === 'texture'
+      ? 'Starting CPU texture quantizer...'
+      : 'Starting SAM 2.1 + SigLIP pipeline...';
 
   try {
     const reqBody = {
       rack: { name: 'Studio AMS Rack', slots: state.rack },
+      mode: state.paintMode,
+      subdivide_edges: state.subdivideEdges,
       num_views: state.numViews,
       layer_height_mm: parseFloat(el.sliderLayerHeight.value),
       min_faces: parseInt(el.sliderMinFaces.value, 10),
@@ -1355,11 +1450,12 @@ async function startAutoPaint() {
       if (payload.status === 'done') {
         es.close();
         state.activeJobSource = null;
-        await refreshSlotsAndState();
+        await refreshSlotsAndState(Boolean(payload.geometry_changed));
         el.btnAutoPaint.disabled = false;
         el.btnResetRaw.disabled = false;
         el.paintProgressWrap.hidden = true;
-        showToast(`Auto-Painted in ${Number(payload.elapsed_s || 0).toFixed(1)}s`);
+        const label = payload.mode === 'texture' ? 'Texture quantized' : 'Auto-Painted';
+        showToast(`${label} in ${Number(payload.elapsed_s || 0).toFixed(2)}s`);
       } else if (payload.status === 'error') {
         es.close();
         state.activeJobSource = null;
@@ -1379,17 +1475,37 @@ async function startAutoPaint() {
   }
 }
 
-async function refreshSlotsAndState() {
+async function refreshSlotsAndState(forceGeometry = false) {
   if (!state.sessionId) return;
-  const [fsBuf, st] = await Promise.all([
-    (await fetch(`/api/session/${state.sessionId}/face_slots`)).arrayBuffer(),
-    fetchJson(`/api/session/${state.sessionId}/state`),
-  ]);
-  const n = new Int32Array(fsBuf, 0, 2)[0];
-  state.faceSlots = new Int32Array(fsBuf, 8, n).slice();
-  state.faceRegions = new Int32Array(fsBuf, 8 + n * 4, n).slice();
+  const st = await fetchJson(`/api/session/${state.sessionId}/state`);
+  if (st.rack && Array.isArray(st.rack.slots)) {
+    state.rack = st.rack.slots;
+    if (state.brushSlot >= state.rack.length) state.brushSlot = 0;
+    renderSpoolRack();
+  }
   state.hasPainted = Boolean(st.has_painted);
-  recolorGeometryFaces();
+  state.meshMeta = st.mesh_stats;
+
+  const ms = st.mesh_stats;
+  if (ms) {
+    el.metaFaces.textContent = `${ms.cleaned_faces.toLocaleString()} tris`;
+    el.metaWt.textContent = ms.is_watertight ? 'Manifold' : 'Open edges';
+    el.metaWt.className = `spec-tag${ms.is_watertight ? ' good' : ''}`;
+  }
+
+  if (forceGeometry || (ms && ms.cleaned_faces !== state.nFaces)) {
+    state.undoStack = [];
+    state.redoStack = [];
+    updateUndoRedoButtons();
+    const geomBuf = await (await fetch(`/api/session/${state.sessionId}/geometry`)).arrayBuffer();
+    buildGeometryFromBinary(geomBuf, { preserveCamera: true });
+  } else {
+    const fsBuf = await (await fetch(`/api/session/${state.sessionId}/face_slots`)).arrayBuffer();
+    const n = new Int32Array(fsBuf, 0, 2)[0];
+    state.faceSlots = new Int32Array(fsBuf, 8, n).slice();
+    state.faceRegions = new Int32Array(fsBuf, 8 + n * 4, n).slice();
+    recolorGeometryFaces();
+  }
   updateSwapStatsUI(st.swap_summary);
 }
 
@@ -2032,6 +2148,20 @@ function wireEvents() {
   });
 
   // Auto-Paint & Optimizers
+  if (el.btnAutoSpools) {
+    el.btnAutoSpools.addEventListener('click', autoPickSpoolsFromTexture);
+  }
+  el.paintModeBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      setPaintMode(btn.dataset.mode);
+    });
+  });
+  if (el.chkSubdivideEdges) {
+    el.chkSubdivideEdges.addEventListener('change', () => {
+      state.subdivideEdges = el.chkSubdivideEdges.checked;
+    });
+  }
   el.viewPresetBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       state.numViews = parseInt(btn.dataset.views, 10);

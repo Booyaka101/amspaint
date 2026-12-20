@@ -18,7 +18,7 @@ from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 import trimesh
@@ -31,7 +31,7 @@ from pydantic import BaseModel, Field
 from amspaint import DEFAULT_HF_HOME, __version__, ensure_hf_home
 from amspaint.export.bambu_3mf import export_bambu_3mf
 from amspaint.export.project_io import AmspaintProject
-from amspaint.mesh.loader import MeshBundle, MeshLoadError, load_and_prepare_mesh
+from amspaint.mesh.loader import MeshBundle, MeshLoadError, MeshStats, load_and_prepare_mesh
 from amspaint.optimize.swap_planner import OptimizationResult, SwapPlanner, SwapStats
 from amspaint.presets.spools import (
     FILAMENT_PRESETS,
@@ -40,20 +40,18 @@ from amspaint.presets.spools import (
     default_rack,
     presets_by_series,
 )
-from amspaint.render.moderngl_views import ModernGLRenderer, RenderConfig, render_multiview
-from amspaint.segment.sam_lifter import (
-    DEFAULT_SAM2_MODEL_ID,
-    Sam2MeshLifter,
-    SamLifterConfig,
-    SegmentationResult,
+from amspaint.segment.texture_painter import (
+    TexturePaintConfig,
+    TextureRegionInfo,
+    auto_pick_spools_for_bundle,
+    paint_textured_mesh,
 )
-from amspaint.segment.siglip_matcher import (
-    DEFAULT_SIGLIP_MODEL_ID,
-    MatchConfig,
-    MatchResult,
-    SiglipRegionMatcher,
-    SpoolTarget,
-)
+
+if TYPE_CHECKING:
+    from amspaint.segment.siglip_matcher import SpoolTarget
+
+DEFAULT_SAM2_MODEL_ID = "facebook/sam2.1-hiera-large"
+DEFAULT_SIGLIP_MODEL_ID = "google/siglip-base-patch16-384"
 
 STATIC_DIR = Path(__file__).parent / "static"
 MAX_SESSIONS = 16
@@ -275,6 +273,8 @@ def _decode_ref_image(ref_b64: str | None) -> Image.Image | None:
 
 def rack_to_spool_targets(rack: SpoolRack) -> list[SpoolTarget]:
     """Convert a ``SpoolRack`` into ``SpoolTarget`` items for SigLIP matching."""
+    from amspaint.segment.siglip_matcher import SpoolTarget
+
     targets: list[SpoolTarget] = []
     for slot in rack.slots:
         ref_img = _decode_ref_image(slot.reference_image_b64)
@@ -292,17 +292,198 @@ def rack_to_spool_targets(rack: SpoolRack) -> list[SpoolTarget]:
 
 
 @dataclass(slots=True)
+class _LightweightSegmentation:
+    """CPU-only SegmentationResult-compatible container used by Texture Mode."""
+
+    face_regions: np.ndarray
+    num_regions: int
+    regions: list[TextureRegionInfo]
+    view_label_maps: list[np.ndarray] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class _LightweightMatchResult:
+    """CPU-only MatchResult-compatible container used by Texture Mode."""
+
+    face_slots: np.ndarray
+    region_slots: dict[int, int]
+    region_scores: dict[int, dict[int, float]]
+    region_reasons: dict[int, str]
+    active_slots: list[int] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class PaintPipelineResult:
-    """Complete output of running multi-view rendering, SAM 2.1, SigLIP, and swap optimization."""
+    """Complete output of AI Clay or CPU Texture painting plus swap optimization."""
 
     bundle: MeshBundle
-    segmentation: SegmentationResult
-    match_result: MatchResult
+    segmentation: Any
+    match_result: Any
     full_face_regions: np.ndarray
     raw_face_slots: np.ndarray
     optimization: OptimizationResult
     planner: SwapPlanner
     elapsed_s: float
+    rack: SpoolRack | None = None
+    mode: str = "ai"
+    subdivided: bool = False
+    mean_delta_e: float | None = None
+
+
+def resolve_paint_mode(
+    requested_mode: str,
+    bundle: MeshBundle,
+    rack: SpoolRack,
+    *,
+    has_explicit_prompts: bool | None = None,
+) -> Literal["ai", "texture"]:
+    """Resolve ``auto`` / ``ai`` / ``texture`` paint mode from mesh color data and spool prompts."""
+    mode = requested_mode.strip().lower()
+    if mode not in ("auto", "ai", "texture"):
+        raise ValueError(f"Invalid mode {requested_mode!r}; expected 'auto', 'ai', or 'texture'.")
+    if mode == "texture":
+        if not bundle.color_source.has_color:
+            raise ValueError(
+                "Texture mode requires a mesh with UV textures, vertex colors, or face colors. "
+                "Use --mode ai for untextured meshes."
+            )
+        return "texture"
+    if mode == "ai":
+        return "ai"
+    prompts_force_ai = (
+        has_explicit_prompts
+        if has_explicit_prompts is not None
+        else any(slot.prompt.strip() for slot in rack.slots)
+    )
+    if bundle.color_source.has_color and not prompts_force_ai:
+        return "texture"
+    return "ai"
+
+
+def _rebuild_bundle_with_mesh(bundle: MeshBundle, new_mesh: trimesh.Trimesh) -> MeshBundle:
+    """Create an updated MeshBundle after adaptive edge subdivision."""
+    bounds = np.asarray(new_mesh.bounds, dtype=np.float64)
+    bmin, bmax = bounds[0], bounds[1]
+    extents = bmax - bmin
+    norm_center = 0.5 * (bmin + bmax)
+    norm_scale = float(max(np.max(extents) * 0.5, 1e-8))
+    norm_verts = (np.asarray(new_mesh.vertices, dtype=np.float64) - norm_center[None, :]) / norm_scale
+    proxy = trimesh.Trimesh(
+        vertices=norm_verts,
+        faces=np.asarray(new_mesh.faces, dtype=np.int64),
+        process=False,
+    )
+    st = bundle.stats
+    new_stats = MeshStats(
+        source_path=st.source_path,
+        file_format=st.file_format,
+        raw_vertices=st.raw_vertices,
+        raw_faces=st.raw_faces,
+        cleaned_vertices=len(new_mesh.vertices),
+        cleaned_faces=len(new_mesh.faces),
+        proxy_vertices=len(proxy.vertices),
+        proxy_faces=len(proxy.faces),
+        degenerate_faces_removed=st.degenerate_faces_removed,
+        duplicate_faces_removed=st.duplicate_faces_removed,
+        is_decimated=False,
+        is_watertight=bool(new_mesh.is_watertight),
+        manifold_repaired=st.manifold_repaired,
+        bounds_min=(float(bmin[0]), float(bmin[1]), float(bmin[2])),
+        bounds_max=(float(bmax[0]), float(bmax[1]), float(bmax[2])),
+        extents_mm=(float(extents[0]), float(extents[1]), float(extents[2])),
+        surface_area_mm2=float(new_mesh.area),
+    )
+    return MeshBundle(
+        full_mesh=new_mesh,
+        proxy_mesh=proxy,
+        norm_center=norm_center,
+        norm_scale=norm_scale,
+        is_decimated=False,
+        stats=new_stats,
+        color_source=bundle.color_source,
+    )
+
+
+def execute_texture_paint_pipeline(
+    bundle: MeshBundle,
+    rack: SpoolRack,
+    *,
+    subdivide_edges: bool = True,
+    auto_spools: int | None = None,
+    layer_height_mm: float = 0.20,
+    min_faces: int = 12,
+    min_area_mm2: float = 4.0,
+    slider: float = 0.5,
+    flush_grams_per_swap: float = 0.45,
+    progress_cb: ProgressCallback | None = None,
+) -> PaintPipelineResult:
+    """Run CPU-only UV-texture / vertex-color quantization -> AMS swap optimization."""
+    t0 = time.perf_counter()
+
+    def _emit(stage: str, frac: float, msg: str) -> None:
+        if progress_cb is not None:
+            progress_cb(stage, max(0.0, min(1.0, float(frac))), msg)
+
+    tex_res = paint_textured_mesh(
+        bundle,
+        rack,
+        config=TexturePaintConfig(
+            subdivide_edges=subdivide_edges,
+            auto_spools=auto_spools,
+        ),
+        progress_cb=lambda s, f, m: _emit(s, 0.05 + 0.85 * f, m),
+    )
+
+    out_bundle = (
+        _rebuild_bundle_with_mesh(bundle, tex_res.mesh)
+        if tex_res.subdivided or len(tex_res.mesh.vertices) != len(bundle.full_mesh.vertices)
+        else bundle
+    )
+
+    _emit("optimize", 0.92, "Optimizing AMS Z-layer swaps...")
+    planner = SwapPlanner(
+        vertices=np.asarray(out_bundle.full_mesh.vertices, dtype=np.float64),
+        faces=np.asarray(out_bundle.full_mesh.faces, dtype=np.int64),
+        face_slots=tex_res.face_slots,
+        layer_height_mm=layer_height_mm,
+        flush_grams_per_swap=flush_grams_per_swap,
+    )
+    opt = planner.merge_small_islands(
+        min_faces=min_faces,
+        min_area_mm2=min_area_mm2,
+        target_swaps_slider=slider,
+        face_slots=tex_res.face_slots,
+    )
+
+    seg = _LightweightSegmentation(
+        face_regions=tex_res.face_regions,
+        num_regions=len(tex_res.regions),
+        regions=tex_res.regions,
+    )
+    match_res = _LightweightMatchResult(
+        face_slots=tex_res.face_slots,
+        region_slots=tex_res.region_slots,
+        region_scores=tex_res.region_scores,
+        region_reasons=tex_res.region_reasons,
+        active_slots=tex_res.active_slots,
+    )
+
+    elapsed_s = time.perf_counter() - t0
+    _emit("optimize", 1.0, f"Quantized texture in {elapsed_s:.2f}s")
+    return PaintPipelineResult(
+        bundle=out_bundle,
+        segmentation=seg,
+        match_result=match_res,
+        full_face_regions=tex_res.face_regions,
+        raw_face_slots=tex_res.face_slots,
+        optimization=opt,
+        planner=planner,
+        elapsed_s=elapsed_s,
+        rack=tex_res.rack,
+        mode="texture",
+        subdivided=tex_res.subdivided,
+        mean_delta_e=tex_res.mean_delta_e,
+    )
 
 
 def execute_paint_pipeline(
@@ -319,6 +500,10 @@ def execute_paint_pipeline(
     progress_cb: ProgressCallback | None = None,
 ) -> PaintPipelineResult:
     """Run ModernGL multi-view -> SAM 2.1 3D lifting -> SigLIP matching -> Swap optimization."""
+    from amspaint.render.moderngl_views import RenderConfig, render_multiview
+    from amspaint.segment.sam_lifter import Sam2MeshLifter, SamLifterConfig
+    from amspaint.segment.siglip_matcher import MatchConfig, SiglipRegionMatcher
+
     t0 = time.perf_counter()
 
     def _emit(stage: str, frac: float, msg: str) -> None:
@@ -411,6 +596,8 @@ def render_preview_png(
     image_size: int = 768,
 ) -> Path:
     """Render a 3/4 shaded preview PNG of the painted mesh using ModernGL."""
+    from amspaint.render.moderngl_views import ModernGLRenderer, RenderConfig
+
     palette = np.array([slot.rgb_f32 for slot in rack.slots], dtype=np.float32)
     clamped = np.clip(face_slots, 0, len(palette) - 1)
     face_colors = palette[clamped]
@@ -473,6 +660,8 @@ class StudioSession:
     face_slots: np.ndarray
     raw_face_slots: np.ndarray
     face_regions: np.ndarray
+    source_bundle: MeshBundle | None = None
+    paint_mode: str = "ai"
     has_painted: bool = False
     layer_height_mm: float = 0.20
     min_faces: int = 12
@@ -546,10 +735,16 @@ class StudioSession:
 
     def to_state_dict(self) -> dict[str, Any]:
         st = self.bundle.stats
+        src_bundle = self.source_bundle or self.bundle
+        has_tex = bool(src_bundle.color_source.has_color)
+        color_kind = src_bundle.color_source.kind
         return {
             "session_id": self.session_id,
             "mesh_name": self.mesh_name,
             "has_painted": self.has_painted,
+            "has_texture": has_tex,
+            "color_source_kind": color_kind,
+            "paint_mode": self.paint_mode,
             "rack": self.rack.to_dict(),
             "mesh_stats": {
                 "source_path": st.source_path,
@@ -559,6 +754,8 @@ class StudioSession:
                 "proxy_faces": st.proxy_faces,
                 "is_decimated": st.is_decimated,
                 "is_watertight": st.is_watertight,
+                "has_texture": has_tex,
+                "color_source_kind": color_kind,
                 "extents_mm": list(st.extents_mm),
                 "surface_area_mm2": round(st.surface_area_mm2, 2),
             },
@@ -637,12 +834,20 @@ def _publish_job_event(job: PaintJob, payload: dict[str, Any]) -> None:
 
 class PaintRequest(BaseModel):
     rack: dict[str, Any] | None = None
+    mode: Literal["auto", "ai", "texture"] = "auto"
+    subdivide_edges: bool = True
+    auto_spools: int | None = Field(None, ge=1, le=16)
     num_views: int = Field(16, ge=4, le=32)
     layer_height_mm: float = Field(0.20, gt=0.02, le=1.0)
     min_faces: int = Field(12, ge=0, le=5000)
     min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
     slider: float = Field(0.5, ge=0.0, le=1.0)
     flush_grams_per_swap: float = Field(0.45, ge=0.0, le=10.0)
+
+
+class AutoSpoolsRequest(BaseModel):
+    num_spools: int = Field(4, ge=1, le=16)
+    filament_type: str | None = "PLA"
 
 
 class OptimizeRequest(BaseModel):
@@ -835,6 +1040,8 @@ def _create_session_from_bundle(
         face_slots=init_slots,
         raw_face_slots=init_raw,
         face_regions=np.full(n_faces, -1, dtype=np.int32),
+        source_bundle=bundle,
+        paint_mode="texture" if bundle.color_source.has_color else "ai",
         has_painted=has_painted,
         before_stats=before,
         after_stats=after,
@@ -888,7 +1095,8 @@ def create_app(
             paths = [
                 p
                 for p in resolved_examples.iterdir()
-                if p.is_file() and p.suffix.lower() in {".stl", ".obj", ".3mf", ".ply"}
+                if p.is_file()
+                and p.suffix.lower() in {".stl", ".obj", ".3mf", ".ply", ".glb", ".gltf"}
             ]
             paths.sort(
                 key=lambda p: (
@@ -1024,6 +1232,30 @@ def create_app(
             session.rack = rack
             return {"rack": rack.to_dict()}
 
+    @app.post("/api/session/{session_id}/auto_spools")
+    def api_auto_spools(session_id: str, req: AutoSpoolsRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            src_bundle = session.source_bundle or session.bundle
+            if not src_bundle.color_source.has_color:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Active mesh has no UV texture, vertex colors, or face colors for Auto-Pick Spools.",
+                )
+            try:
+                picked = auto_pick_spools_for_bundle(
+                    src_bundle,
+                    num_spools=req.num_spools,
+                    filament_type=req.filament_type,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            session.rack = picked
+            return {
+                "rack": picked.to_dict(),
+                "color_source_kind": src_bundle.color_source.kind,
+            }
+
     @app.post("/api/session/{session_id}/paint")
     def api_start_paint(session_id: str, req: PaintRequest) -> dict[str, Any]:
         session = _require_session(session_id)
@@ -1033,40 +1265,88 @@ def create_app(
             except Exception as exc:
                 raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
 
+        src_bundle = session.source_bundle or session.bundle
+        try:
+            resolved_mode = resolve_paint_mode(req.mode, src_bundle, session.rack)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
         job = PaintJob(job_id=uuid.uuid4().hex[:12], session_id=session_id)
         jobs.put(job.job_id, job)
 
         def _worker() -> None:
+            init_stage = "texture" if resolved_mode == "texture" else "render"
+            init_msg = (
+                "Starting CPU texture quantizer..."
+                if resolved_mode == "texture"
+                else "Starting GPU auto-paint pipeline..."
+            )
             _publish_job_event(
                 job,
                 {
                     "status": "running",
-                    "stage": "render",
+                    "stage": init_stage,
                     "progress": 0.02,
-                    "message": "Starting GPU auto-paint pipeline...",
+                    "message": init_msg,
+                    "mode": resolved_mode,
                 },
             )
             try:
-                res = execute_paint_pipeline(
-                    session.bundle,
-                    session.rack,
-                    num_views=req.num_views,
-                    layer_height_mm=req.layer_height_mm,
-                    min_faces=req.min_faces,
-                    min_area_mm2=req.min_area_mm2,
-                    slider=req.slider,
-                    flush_grams_per_swap=req.flush_grams_per_swap,
-                    progress_cb=lambda st, fr, msg: _publish_job_event(
-                        job,
-                        {
-                            "status": "running",
-                            "stage": st,
-                            "progress": round(fr, 4),
-                            "message": msg,
-                        },
-                    ),
-                )
+                prev_faces = len(session.bundle.full_mesh.faces)
+                if resolved_mode == "texture":
+                    res = execute_texture_paint_pipeline(
+                        src_bundle,
+                        session.rack,
+                        subdivide_edges=req.subdivide_edges,
+                        auto_spools=req.auto_spools,
+                        layer_height_mm=req.layer_height_mm,
+                        min_faces=req.min_faces,
+                        min_area_mm2=req.min_area_mm2,
+                        slider=req.slider,
+                        flush_grams_per_swap=req.flush_grams_per_swap,
+                        progress_cb=lambda st, fr, msg: _publish_job_event(
+                            job,
+                            {
+                                "status": "running",
+                                "stage": st,
+                                "progress": round(fr, 4),
+                                "message": msg,
+                                "mode": resolved_mode,
+                            },
+                        ),
+                    )
+                else:
+                    res = execute_paint_pipeline(
+                        session.bundle,
+                        session.rack,
+                        num_views=req.num_views,
+                        layer_height_mm=req.layer_height_mm,
+                        min_faces=req.min_faces,
+                        min_area_mm2=req.min_area_mm2,
+                        slider=req.slider,
+                        flush_grams_per_swap=req.flush_grams_per_swap,
+                        progress_cb=lambda st, fr, msg: _publish_job_event(
+                            job,
+                            {
+                                "status": "running",
+                                "stage": st,
+                                "progress": round(fr, 4),
+                                "message": msg,
+                                "mode": resolved_mode,
+                            },
+                        ),
+                    )
                 with session.lock:
+                    geometry_changed = len(res.bundle.full_mesh.faces) != prev_faces or (
+                        res.bundle is not session.bundle
+                    )
+                    session.bundle = res.bundle
+                    if geometry_changed:
+                        session._face_adj = None
+                        session._face_centroids_z = None
+                    if res.rack is not None:
+                        session.rack = res.rack
+                    session.paint_mode = resolved_mode
                     session.planner = res.planner
                     session.face_regions = res.full_face_regions
                     session.raw_face_slots = res.raw_face_slots
@@ -1100,14 +1380,21 @@ def create_app(
                         for r in res.segmentation.regions
                     ]
 
+                done_msg = (
+                    f"Texture quantized in {res.elapsed_s:.2f}s"
+                    if resolved_mode == "texture"
+                    else f"Auto-paint complete in {res.elapsed_s:.2f}s"
+                )
                 _publish_job_event(
                     job,
                     {
                         "status": "done",
                         "stage": "optimize",
                         "progress": 1.0,
-                        "message": f"Auto-paint complete in {res.elapsed_s:.2f}s",
+                        "message": done_msg,
                         "elapsed_s": round(res.elapsed_s, 2),
+                        "mode": resolved_mode,
+                        "geometry_changed": geometry_changed,
                     },
                 )
             except Exception as exc:
@@ -1123,7 +1410,7 @@ def create_app(
                 )
 
         threading.Thread(target=_worker, daemon=True).start()
-        return {"job_id": job.job_id, "status": "queued"}
+        return {"job_id": job.job_id, "status": "queued", "mode": resolved_mode}
 
     @app.get("/api/job/{job_id}")
     def api_job_status(job_id: str) -> dict[str, Any]:

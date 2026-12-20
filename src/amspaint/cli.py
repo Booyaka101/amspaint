@@ -133,7 +133,9 @@ def ui(
 
 @app.command()
 def paint(
-    input_mesh: Path = typer.Argument(..., help="Input 3D mesh (.stl, .obj, or .3mf)."),
+    input_mesh: Path = typer.Argument(
+        ..., help="Input 3D mesh (.stl, .obj, .3mf, .ply, .off, .glb, or .gltf)."
+    ),
     spools: str | None = typer.Option(
         None,
         "--spools",
@@ -145,6 +147,23 @@ def paint(
         "--out",
         "-o",
         help="Output Bambu/Orca .3mf path (defaults to <stem>_painted.3mf).",
+    ),
+    mode: str = typer.Option(
+        "auto",
+        "--mode",
+        help="Painting engine: 'auto' (texture when mesh has colors and no text prompts), 'ai', or 'texture'.",
+    ),
+    auto_spools: int | None = typer.Option(
+        None,
+        "--auto-spools",
+        min=4,
+        max=16,
+        help="Auto-pick N (4..16) Bambu filament presets from surface colors in texture mode.",
+    ),
+    subdivide_edges: bool = typer.Option(
+        True,
+        "--subdivide-edges/--no-subdivide-edges",
+        help="Adaptively subdivide triangles across high-contrast texture edges (manifold).",
     ),
     layer_height: float = typer.Option(
         0.20, "--layer-height", min=0.04, max=1.0, help="Slice layer height in mm."
@@ -159,28 +178,43 @@ def paint(
         0.5, "--slider", min=0.0, max=1.0, help="Purge vs detail cleanup aggressiveness (0..1)."
     ),
     views: int = typer.Option(
-        16, "--views", min=4, max=32, help="Number of Fibonacci sphere viewpoints."
+        16, "--views", min=4, max=32, help="Number of Fibonacci sphere viewpoints (AI mode)."
     ),
     preview: bool = typer.Option(
         False, "--preview", help="Save a shaded PNG preview next to the output .3mf."
     ),
 ) -> None:
-    """Run headless GPU SAM 2.1 + SigLIP auto-painting and export a native .3mf."""
+    """Paint a 3D mesh (CPU Texture Quantizer or GPU SAM 2.1 + SigLIP) and export a native .3mf."""
     if not input_mesh.exists():
         typer.secho(f"Input mesh not found: {input_mesh}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+    mode_norm = mode.strip().lower()
+    if mode_norm not in ("auto", "ai", "texture"):
+        typer.secho(
+            f"Invalid --mode {mode!r}; expected one of: auto, ai, texture.",
+            fg=typer.colors.RED,
+            err=True,
+        )
         raise typer.Exit(1)
 
     from amspaint.export.bambu_3mf import export_bambu_3mf
     from amspaint.mesh.loader import MeshLoadError, load_and_prepare_mesh
     from amspaint.presets.spools import default_rack, parse_spools_spec
-    from amspaint.server import execute_paint_pipeline, render_preview_png
+    from amspaint.server import (
+        execute_paint_pipeline,
+        execute_texture_paint_pipeline,
+        render_preview_png,
+        resolve_paint_mode,
+    )
 
     try:
-        rack = parse_spools_spec(spools) if spools else default_rack(4)
+        rack = parse_spools_spec(spools) if spools else default_rack(auto_spools or 4)
     except ValueError as exc:
         typer.secho(f"Invalid --spools spec: {exc}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
+    has_explicit_prompts = bool(spools and any(slot.prompt.strip() for slot in rack.slots))
     out_path = out or input_mesh.with_name(f"{input_mesh.stem}_painted.3mf")
     last_stage = {"stage": ""}
 
@@ -191,22 +225,47 @@ def paint(
 
     try:
         bundle = load_and_prepare_mesh(input_mesh, progress_cb=_on_progress)
-        res = execute_paint_pipeline(
+        resolved_mode = resolve_paint_mode(
+            mode_norm,
             bundle,
             rack,
-            num_views=views,
-            layer_height_mm=layer_height,
-            min_faces=min_island_faces,
-            min_area_mm2=min_island_area,
-            slider=slider,
-            progress_cb=_on_progress,
+            has_explicit_prompts=has_explicit_prompts,
         )
+        if auto_spools is not None and resolved_mode != "texture":
+            raise ValueError("--auto-spools requires texture mode on a textured or vertex-colored mesh.")
+
+        if resolved_mode == "texture":
+            res = execute_texture_paint_pipeline(
+                bundle,
+                rack,
+                subdivide_edges=subdivide_edges,
+                auto_spools=auto_spools,
+                layer_height_mm=layer_height,
+                min_faces=min_island_faces,
+                min_area_mm2=min_island_area,
+                slider=slider,
+                progress_cb=_on_progress,
+            )
+        else:
+            res = execute_paint_pipeline(
+                bundle,
+                rack,
+                num_views=views,
+                layer_height_mm=layer_height,
+                min_faces=min_island_faces,
+                min_area_mm2=min_island_area,
+                slider=slider,
+                progress_cb=_on_progress,
+            )
+
+        out_bundle = res.bundle
+        out_rack = res.rack or rack
         export_bambu_3mf(
             out_path,
-            vertices=np.asarray(bundle.full_mesh.vertices, dtype=np.float64),
-            faces=np.asarray(bundle.full_mesh.faces, dtype=np.int64),
+            vertices=np.asarray(out_bundle.full_mesh.vertices, dtype=np.float64),
+            faces=np.asarray(out_bundle.full_mesh.faces, dtype=np.int64),
             face_slots=res.optimization.updated_face_slots,
-            rack=rack,
+            rack=out_rack,
             model_name=input_mesh.stem,
         )
     except (MeshLoadError, ValueError, RuntimeError) as exc:
@@ -214,12 +273,17 @@ def paint(
         raise typer.Exit(1)
 
     opt = res.optimization
+    face_note = (
+        f"faces {bundle.stats.cleaned_faces:,}->{out_bundle.stats.cleaned_faces:,} | "
+        if out_bundle.stats.cleaned_faces != bundle.stats.cleaned_faces
+        else ""
+    )
     typer.echo(
-        f"Summary: {opt.before_swaps} -> {opt.after_swaps} swaps "
+        f"Summary: [{resolved_mode}] {face_note}{opt.before_swaps} -> {opt.after_swaps} swaps "
         f"(-{opt.pct_saved:.1f}% purge waste) | "
         f"purge saved {opt.purge_grams_saved:.2f} g | "
         f"merged {opt.merged_island_count} islands | "
-        f"{len(res.match_result.active_slots)}/{len(rack.slots)} spools active | "
+        f"{len(res.match_result.active_slots)}/{len(out_rack.slots)} spools active | "
         f"{res.elapsed_s:.2f}s"
     )
     typer.echo(f"Saved 3MF: {out_path}")
@@ -227,9 +291,9 @@ def paint(
     if preview:
         preview_path = out_path.with_name(f"{out_path.stem}_preview.png")
         render_preview_png(
-            bundle.full_mesh,
+            out_bundle.full_mesh,
             res.optimization.updated_face_slots,
-            rack,
+            out_rack,
             preview_path,
         )
         typer.echo(f"Saved Preview: {preview_path}")
