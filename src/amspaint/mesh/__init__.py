@@ -1,7 +1,10 @@
-"""Mesh loading, cleanup, normalization, decimation proxy, and label projection."""
+"""Mesh loading, cleanup, color preservation, normalization, decimation proxy, and label projection."""
 
 from amspaint.mesh.loader import (
+    ColorSourceKind,
+    MaterialTexture,
     MeshBundle,
+    MeshColorSource,
     MeshLoadError,
     MeshStats,
     ProgressCallback,
@@ -10,7 +13,10 @@ from amspaint.mesh.loader import (
 )
 
 __all__ = [
+    "ColorSourceKind",
+    "MaterialTexture",
     "MeshBundle",
+    "MeshColorSource",
     "MeshLoadError",
     "MeshStats",
     "ProgressCallback",

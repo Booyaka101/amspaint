@@ -1,23 +1,54 @@
-"""Robust STL/OBJ/3MF mesh loading, cleanup, normalization, and decimation proxy."""
+"""Robust STL/OBJ/3MF/PLY/GLB mesh loading, color extraction, cleanup, and decimation proxy."""
 
 from __future__ import annotations
 
 import warnings
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import trimesh
+from PIL import Image
 from scipy.spatial import cKDTree
 
 ProgressCallback = Callable[[str, float, str], None]
 
 SUPPORTED_EXTENSIONS = {".stl", ".obj", ".3mf", ".ply", ".off", ".glb", ".gltf"}
+ColorSourceKind = Literal["uv_texture", "vertex_color", "face_color", "none"]
+WrapMode = Literal["repeat", "clamp"]
 
 
 class MeshLoadError(ValueError):
     """Raised when a mesh file cannot be loaded or contains no valid geometry."""
+
+
+@dataclass(slots=True)
+class MaterialTexture:
+    """Single material RGBA texture and PBR/diffuse base color factor."""
+
+    name: str = ""
+    image_rgba: Image.Image | None = None
+    base_color_factor: tuple[float, float, float, float] = (1.0, 1.0, 1.0, 1.0)
+    wrap_s: WrapMode = "repeat"
+    wrap_t: WrapMode = "repeat"
+
+
+@dataclass(slots=True)
+class MeshColorSource:
+    """Surface color data preserved from trimesh visuals across mesh cleanup."""
+
+    kind: ColorSourceKind = "none"
+    uv: np.ndarray | None = None  # (V, 2) float64 aligned with full_mesh.vertices
+    materials: list[MaterialTexture] = field(default_factory=list)
+    face_material_ids: np.ndarray | None = None  # (F,) int32 into materials (-1 if none)
+    vertex_colors: np.ndarray | None = None  # (V, 4) uint8 RGBA aligned with full_mesh.vertices
+    face_colors: np.ndarray | None = None  # (F, 4) uint8 RGBA aligned with full_mesh.faces
+
+    @property
+    def has_color(self) -> bool:
+        return self.kind != "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +84,7 @@ class MeshBundle:
     norm_scale: float
     is_decimated: bool
     stats: MeshStats
+    color_source: MeshColorSource = field(default_factory=MeshColorSource)
 
     def normalize_points(self, points: np.ndarray) -> np.ndarray:
         """Transform world-space points into normalized [-1, 1]^3 proxy space."""
@@ -101,7 +133,235 @@ def _emit(
         progress_cb(stage, max(0.0, min(1.0, float(fraction))), message)
 
 
-def _load_raw_trimesh(path: Path) -> trimesh.Trimesh:
+def _normalize_rgba_factor(raw: object) -> tuple[float, float, float, float]:
+    """Normalize a trimesh PBR/diffuse color factor to RGBA floats in ``[0.0, 1.0]``."""
+    if raw is None:
+        return (1.0, 1.0, 1.0, 1.0)
+    arr = np.asarray(raw, dtype=np.float64).ravel()
+    if arr.size < 3:
+        return (1.0, 1.0, 1.0, 1.0)
+    raw_arr = np.asarray(raw)
+    if np.issubdtype(raw_arr.dtype, np.integer) or float(np.max(arr)) > 1.0:
+        arr = arr / 255.0
+    r = float(np.clip(arr[0], 0.0, 1.0))
+    g = float(np.clip(arr[1], 0.0, 1.0))
+    b = float(np.clip(arr[2], 0.0, 1.0))
+    a = float(np.clip(arr[3], 0.0, 1.0)) if arr.size >= 4 else 1.0
+    return (r, g, b, a)
+
+
+def _extract_wrap_mode(mat: object, key: str) -> WrapMode:
+    """Extract glTF/OpenGL sampler wrap mode (clamp vs repeat) from material metadata."""
+    val = getattr(mat, key, None)
+    if val is None:
+        kwargs = getattr(mat, "kwargs", None)
+        if isinstance(kwargs, dict):
+            val = kwargs.get(key)
+            if val is None and isinstance(kwargs.get("sampler"), dict):
+                val = kwargs["sampler"].get(key)
+    if val in (33071, "clamp", "CLAMP", "CLAMP_TO_EDGE"):
+        return "clamp"
+    return "repeat"
+
+
+def _to_rgba_u8(arr: np.ndarray) -> np.ndarray:
+    """Convert an RGB/RGBA color array to contiguous ``(N, 4)`` uint8 RGBA."""
+    c = np.asarray(arr)
+    if c.ndim == 1:
+        c = c[None, :]
+    if np.issubdtype(c.dtype, np.floating):
+        scale = 255.0 if float(np.nanmax(c)) <= 1.0 else 1.0
+        c = np.clip(np.round(c * scale), 0, 255).astype(np.uint8)
+    else:
+        c = np.clip(c, 0, 255).astype(np.uint8)
+    if c.shape[1] == 3:
+        alpha = np.full((c.shape[0], 1), 255, dtype=np.uint8)
+        c = np.hstack((c, alpha))
+    return np.ascontiguousarray(c[:, :4], dtype=np.uint8)
+
+
+def _extract_submesh_visual(
+    sub: trimesh.Trimesh,
+) -> tuple[ColorSourceKind, np.ndarray | None, MaterialTexture | None, np.ndarray | None, np.ndarray | None]:
+    """Inspect a single submesh's trimesh visual before any concatenation or cleanup."""
+    vis = getattr(sub, "visual", None)
+    if vis is None:
+        return "none", None, None, None, None
+
+    if isinstance(vis, trimesh.visual.TextureVisuals):
+        mat = getattr(vis, "material", None)
+        if isinstance(mat, trimesh.visual.material.MultiMaterial):
+            sub_mats = getattr(mat, "materials", None)
+            mat = sub_mats[0] if sub_mats else None
+
+        img: Image.Image | None = None
+        raw_img = None
+        if mat is not None:
+            raw_img = getattr(mat, "baseColorTexture", None)
+            if raw_img is None:
+                raw_img = getattr(mat, "image", None)
+        if raw_img is None:
+            raw_img = getattr(vis, "image", None)
+        if isinstance(raw_img, Image.Image):
+            img = raw_img.convert("RGBA").copy()
+
+        raw_factor = None
+        if mat is not None:
+            raw_factor = getattr(mat, "baseColorFactor", None)
+            if raw_factor is None:
+                raw_factor = getattr(mat, "diffuse", None)
+        factor = _normalize_rgba_factor(raw_factor)
+
+        mat_tex = MaterialTexture(
+            name=str(getattr(mat, "name", "") or ""),
+            image_rgba=img,
+            base_color_factor=factor,
+            wrap_s=_extract_wrap_mode(mat, "wrapS") if mat is not None else "repeat",
+            wrap_t=_extract_wrap_mode(mat, "wrapT") if mat is not None else "repeat",
+        )
+
+        raw_uv = getattr(vis, "uv", None)
+        uv: np.ndarray | None = None
+        if (
+            raw_uv is not None
+            and np.ndim(raw_uv) == 2
+            and len(raw_uv) == len(sub.vertices)
+            and raw_uv.shape[1] >= 2
+        ):
+            uv = np.asarray(raw_uv[:, :2], dtype=np.float64).copy()
+
+        if img is not None and uv is not None:
+            return "uv_texture", uv, mat_tex, None, None
+
+        # Solid PBR / MTL material without texture image: represent as face color + material
+        if mat is not None and (raw_factor is not None or img is not None or getattr(vis, "defined", False)):
+            rgba_u8 = np.array(
+                [round(c * 255.0) for c in factor],
+                dtype=np.uint8,
+            )
+            fc = np.broadcast_to(rgba_u8, (len(sub.faces), 4)).copy()
+            return "face_color", uv, mat_tex, None, fc
+        return "none", None, None, None, None
+
+    if isinstance(vis, trimesh.visual.ColorVisuals) and getattr(vis, "defined", False):
+        vkind = getattr(vis, "kind", None)
+        if vkind == "vertex":
+            raw_vc = getattr(vis, "vertex_colors", None)
+            if raw_vc is not None and len(raw_vc) == len(sub.vertices):
+                return "vertex_color", None, None, _to_rgba_u8(raw_vc), None
+        if vkind == "face":
+            raw_fc = getattr(vis, "face_colors", None)
+            if raw_fc is not None and len(raw_fc) == len(sub.faces):
+                return "face_color", None, None, None, _to_rgba_u8(raw_fc)
+
+    return "none", None, None, None, None
+
+
+def _combine_submeshes_and_colors(
+    submeshes: list[trimesh.Trimesh],
+) -> tuple[trimesh.Trimesh, MeshColorSource]:
+    """Concatenate scene submeshes while preserving all UVs, materials, and vertex/face colors."""
+    extracted = [_extract_submesh_visual(sub) for sub in submeshes]
+    kinds = {item[0] for item in extracted}
+
+    all_v: list[np.ndarray] = []
+    all_f: list[np.ndarray] = []
+    v_offset = 0
+    for sub in submeshes:
+        v = np.asarray(sub.vertices, dtype=np.float64)
+        f = np.asarray(sub.faces, dtype=np.int64)
+        all_v.append(v)
+        all_f.append(f + v_offset)
+        v_offset += len(v)
+
+    merged_v = np.vstack(all_v)
+    merged_f = np.vstack(all_f)
+    raw_mesh = trimesh.Trimesh(vertices=merged_v, faces=merged_f, process=False)
+
+    if kinds == {"none"}:
+        return raw_mesh, MeshColorSource(kind="none")
+
+    total_v = len(merged_v)
+    total_f = len(merged_f)
+
+    if "uv_texture" in kinds:
+        uv_all = np.zeros((total_v, 2), dtype=np.float64)
+        materials: list[MaterialTexture] = []
+        face_mat_ids = np.full(total_f, -1, dtype=np.int32)
+        vc_all: np.ndarray | None = None
+        fc_all: np.ndarray | None = None
+        v_pos = 0
+        f_pos = 0
+        for sub, (skind, suv, smat, svc, sfc) in zip(submeshes, extracted):
+            nv = len(sub.vertices)
+            nf = len(sub.faces)
+            if suv is not None:
+                uv_all[v_pos : v_pos + nv] = suv
+            if smat is not None:
+                mat_idx = len(materials)
+                materials.append(smat)
+                face_mat_ids[f_pos : f_pos + nf] = mat_idx
+            elif skind == "vertex_color" and svc is not None:
+                if vc_all is None:
+                    vc_all = np.full((total_v, 4), 255, dtype=np.uint8)
+                vc_all[v_pos : v_pos + nv] = svc
+            elif skind == "face_color" and sfc is not None:
+                if fc_all is None:
+                    fc_all = np.full((total_f, 4), 255, dtype=np.uint8)
+                fc_all[f_pos : f_pos + nf] = sfc
+            else:
+                mat_idx = len(materials)
+                materials.append(MaterialTexture(name="default"))
+                face_mat_ids[f_pos : f_pos + nf] = mat_idx
+            v_pos += nv
+            f_pos += nf
+        return raw_mesh, MeshColorSource(
+            kind="uv_texture",
+            uv=uv_all,
+            materials=materials,
+            face_material_ids=face_mat_ids,
+            vertex_colors=vc_all,
+            face_colors=fc_all,
+        )
+
+    if "vertex_color" in kinds:
+        vc_all = np.full((total_v, 4), 255, dtype=np.uint8)
+        v_pos = 0
+        for sub, (_skind, _suv, smat, svc, sfc) in zip(submeshes, extracted):
+            nv = len(sub.vertices)
+            if svc is not None:
+                vc_all[v_pos : v_pos + nv] = svc
+            elif smat is not None:
+                rgba_u8 = np.array([round(c * 255.0) for c in smat.base_color_factor], dtype=np.uint8)
+                vc_all[v_pos : v_pos + nv] = rgba_u8
+            elif sfc is not None and len(sfc) > 0:
+                vc_all[v_pos : v_pos + nv] = sfc[0]
+            v_pos += nv
+        return raw_mesh, MeshColorSource(kind="vertex_color", vertex_colors=vc_all)
+
+    # Pure face_color / multi-material solid colors
+    fc_all = np.full((total_f, 4), 255, dtype=np.uint8)
+    materials = []
+    face_mat_ids = np.full(total_f, -1, dtype=np.int32)
+    f_pos = 0
+    for sub, (_skind, _suv, smat, _svc, sfc) in zip(submeshes, extracted):
+        nf = len(sub.faces)
+        if sfc is not None:
+            fc_all[f_pos : f_pos + nf] = sfc
+        if smat is not None:
+            mat_idx = len(materials)
+            materials.append(smat)
+            face_mat_ids[f_pos : f_pos + nf] = mat_idx
+        f_pos += nf
+    return raw_mesh, MeshColorSource(
+        kind="face_color",
+        materials=materials,
+        face_material_ids=face_mat_ids if materials else None,
+        face_colors=fc_all,
+    )
+
+
+def _load_raw_mesh_and_colors(path: Path) -> tuple[trimesh.Trimesh, MeshColorSource]:
     if not path.exists():
         raise MeshLoadError(f"Mesh file not found: {path}")
     suffix = path.suffix.lower()
@@ -111,27 +371,151 @@ def _load_raw_trimesh(path: Path) -> trimesh.Trimesh:
         )
 
     try:
-        loaded = trimesh.load(str(path), force="mesh", process=False)
+        loaded = trimesh.load(str(path), process=False)
     except Exception as exc:
         raise MeshLoadError(f"Failed to load mesh '{path.name}': {exc}") from exc
 
     if isinstance(loaded, trimesh.Scene):
-        meshes = [
+        submeshes = [
             geom
             for geom in loaded.dump(concatenate=False)
             if isinstance(geom, trimesh.Trimesh) and len(geom.faces) > 0
         ]
-        if not meshes:
+        if not submeshes:
             raise MeshLoadError(f"Mesh scene '{path.name}' contains no triangle geometry.")
-        mesh = trimesh.util.concatenate(meshes)
+        mesh, color_source = _combine_submeshes_and_colors(submeshes)
     elif isinstance(loaded, trimesh.Trimesh):
-        mesh = loaded
+        if len(loaded.vertices) == 0 or len(loaded.faces) == 0:
+            raise MeshLoadError(f"Mesh '{path.name}' has 0 vertices or 0 faces.")
+        mesh, color_source = _combine_submeshes_and_colors([loaded])
     else:
-        raise MeshLoadError(f"Loaded object from '{path.name}' is not a triangle mesh: {type(loaded)}")
+        raise MeshLoadError(
+            f"Loaded object from '{path.name}' is not a triangle mesh: {type(loaded)}"
+        )
 
     if len(mesh.vertices) == 0 or len(mesh.faces) == 0:
         raise MeshLoadError(f"Mesh '{path.name}' has 0 vertices or 0 faces.")
+    return mesh, color_source
+
+
+def _load_raw_trimesh(path: Path) -> trimesh.Trimesh:
+    mesh, _ = _load_raw_mesh_and_colors(path)
     return mesh
+
+
+def _clean_colored_mesh(
+    mesh: trimesh.Trimesh,
+    color_source: MeshColorSource,
+) -> tuple[trimesh.Trimesh, MeshColorSource, int, int, bool]:
+    """Clean geometry while keeping UV seams unmerged and color arrays aligned."""
+    verts = np.asarray(mesh.vertices, dtype=np.float64).copy()
+    faces = np.asarray(mesh.faces, dtype=np.int64).copy()
+    uv = color_source.uv.copy() if color_source.uv is not None else None
+    vc = color_source.vertex_colors.copy() if color_source.vertex_colors is not None else None
+    fc = color_source.face_colors.copy() if color_source.face_colors is not None else None
+    fmat = color_source.face_material_ids.copy() if color_source.face_material_ids is not None else None
+
+    # 1. Drop faces referencing non-finite vertices or out-of-range indices
+    finite_v = np.isfinite(verts).all(axis=1)
+    if uv is not None:
+        finite_v &= np.isfinite(uv).all(axis=1)
+    valid_f = (faces >= 0).all(axis=1) & (faces < len(verts)).all(axis=1)
+    valid_f[valid_f] &= finite_v[faces[valid_f]].all(axis=1)
+    if not np.all(valid_f):
+        faces = faces[valid_f]
+        if fc is not None:
+            fc = fc[valid_f]
+        if fmat is not None:
+            fmat = fmat[valid_f]
+
+    if len(faces) == 0:
+        raise MeshLoadError("All faces were degenerate or invalid after cleanup.")
+
+    # 2. Merge duplicate vertices while preserving UV seams (merge_tex=False) and color seams
+    referenced = np.zeros(len(verts), dtype=bool)
+    referenced[faces] = True
+    digits_vertex = trimesh.util.decimal_to_digits(trimesh.tol.merge)
+    stacked_parts = [verts * (10**digits_vertex)]
+    if uv is not None:
+        stacked_parts.append(uv * (10**4))
+    if vc is not None:
+        stacked_parts.append(vc.astype(np.float64))
+    stacked = np.column_stack(stacked_parts).round().astype(np.int64)
+
+    u_idx, inv = trimesh.grouping.unique_rows(stacked[referenced], keep_order=True)
+    ref_indices = np.nonzero(referenced)[0]
+    keep_v = ref_indices[u_idx]
+    inv_full = np.zeros(len(verts), dtype=np.int64)
+    inv_full[referenced] = inv
+
+    verts = verts[keep_v]
+    faces = inv_full[faces]
+    if uv is not None:
+        uv = uv[keep_v]
+    if vc is not None:
+        vc = vc[keep_v]
+
+    cleaned = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+
+    # 3. Remove degenerate faces with aligned color/material masks
+    before_degen = len(cleaned.faces)
+    nondegenerate_mask = cleaned.nondegenerate_faces(height=1e-10)
+    degen_removed = int(before_degen - int(np.count_nonzero(nondegenerate_mask)))
+    if degen_removed > 0:
+        cleaned.update_faces(nondegenerate_mask)
+        if fc is not None:
+            fc = fc[nondegenerate_mask]
+        if fmat is not None:
+            fmat = fmat[nondegenerate_mask]
+
+    # 4. Remove duplicate faces with aligned color/material masks
+    before_dup = len(cleaned.faces)
+    unique_mask = cleaned.unique_faces()
+    dup_removed = int(before_dup - int(np.count_nonzero(unique_mask)))
+    if dup_removed > 0:
+        cleaned.update_faces(unique_mask)
+        if fc is not None:
+            fc = fc[unique_mask]
+        if fmat is not None:
+            fmat = fmat[unique_mask]
+
+    if len(cleaned.faces) == 0 or len(cleaned.vertices) == 0:
+        raise MeshLoadError("All faces were degenerate or invalid after cleanup.")
+
+    # 5. Drop unreferenced vertices while keeping uv / vertex_colors aligned
+    ref2 = np.zeros(len(cleaned.vertices), dtype=bool)
+    ref2[cleaned.faces] = True
+    if not np.all(ref2):
+        keep2 = np.flatnonzero(ref2)
+        remap = np.full(len(cleaned.vertices), -1, dtype=np.int64)
+        remap[keep2] = np.arange(len(keep2), dtype=np.int64)
+        cleaned = trimesh.Trimesh(
+            vertices=np.asarray(cleaned.vertices, dtype=np.float64)[keep2],
+            faces=remap[np.asarray(cleaned.faces, dtype=np.int64)],
+            process=False,
+        )
+        if uv is not None:
+            uv = uv[keep2]
+        if vc is not None:
+            vc = vc[keep2]
+
+    # Skip geometry-only PyMeshLab rebuild when surface colors exist so UVs/colors stay intact.
+    try:
+        if cleaned.is_watertight and cleaned.volume < 0:
+            cleaned.invert()
+        trimesh.repair.fix_normals(cleaned, multibody=True)
+    except Exception:
+        pass
+
+    cleaned_source = MeshColorSource(
+        kind=color_source.kind,
+        uv=uv,
+        materials=list(color_source.materials),
+        face_material_ids=fmat,
+        vertex_colors=vc,
+        face_colors=fc,
+    )
+    return cleaned, cleaned_source, degen_removed, dup_removed, False
 
 
 def _clean_mesh(
@@ -331,14 +715,20 @@ def load_and_prepare_mesh(
     mesh_path = Path(path)
     _emit(progress_cb, "mesh_load", 0.05, f"Loading {mesh_path.name}...")
 
-    raw = _load_raw_trimesh(mesh_path)
+    raw, raw_color_source = _load_raw_mesh_and_colors(mesh_path)
     raw_verts = len(raw.vertices)
     raw_faces = len(raw.faces)
 
     _emit(progress_cb, "mesh_clean", 0.30, f"Cleaning {raw_faces:,} triangles...")
-    full_mesh, degen_removed, dup_removed, manifold_repaired = _clean_mesh(
-        raw, repair_manifold=repair_manifold
-    )
+    if raw_color_source.has_color:
+        full_mesh, color_source, degen_removed, dup_removed, manifold_repaired = _clean_colored_mesh(
+            raw, raw_color_source
+        )
+    else:
+        full_mesh, degen_removed, dup_removed, manifold_repaired = _clean_mesh(
+            raw, repair_manifold=repair_manifold
+        )
+        color_source = raw_color_source
 
     bounds = np.asarray(full_mesh.bounds, dtype=np.float64)
     bmin = bounds[0]
@@ -404,4 +794,5 @@ def load_and_prepare_mesh(
         norm_scale=norm_scale,
         is_decimated=is_decimated,
         stats=stats,
+        color_source=color_source,
     )

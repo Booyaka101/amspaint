@@ -2,6 +2,14 @@
 
 All notable changes to AMSPaint are documented in this file.
 
+## [1.2.0] - 2026-12-20
+
+### Added
+- **Color-Preserving Mesh Loader** (`src/amspaint/mesh/loader.py`): Added `MeshColorSource` (`kind: 'uv_texture' | 'vertex_color' | 'face_color' | 'none'`) and `MaterialTexture` on `MeshBundle`. Extracts UV coordinates, Pillow RGBA textures, PBR `baseColorFactor` / MTL `diffuse`, wrap/clamp modes, per-vertex/per-face RGBA, and per-face material indices across multi-material glTF/OBJ scenes via `Scene.dump(concatenate=False)` before geometry cleanup. Keeps UV seams unmerged (`merge_tex=False`), preserves alignment across degenerate/duplicate face masking, and skips geometry-only PyMeshLab rebuilds when surface colors exist while leaving untextured STL/OBJ/3MF loading unchanged.
+- **CPU UV-Texture and Vertex-Color Filament Quantizer** (`src/amspaint/segment/texture_painter.py`): Zero-PyTorch/CUDA/HF engine (NumPy + SciPy + Pillow) implementing vectorized sRGB -> linear -> XYZ -> CIE Lab conversion, exact CIEDE2000 matching, 7-point barycentric interior triangle sampling, medoid-cluster dominant color estimation, adaptive conformal Red-Green (`1-to-4` / `1-to-2` / `1-to-3`) edge subdivision across boundaries with spread > 18 Delta-E (capped at 150,000 faces / depth 2) to stay manifold and reduce stair-stepping, and deterministic area-weighted Lab k-means++ with greedy distinct Bambu preset selection (`--auto-spools 4..16`). Feeds straight into `SwapPlanner` and `export_bambu_3mf`.
+- **CLI & Web Studio Texture Mode** (`src/amspaint/cli.py`, `src/amspaint/server.py`, `src/amspaint/static/`): Added `--mode {auto,ai,texture}`, `--auto-spools INT` (4..16), and `--subdivide-edges/--no-subdivide-edges` to `amspaint paint`. Added `has_texture` / `color_source_kind` state reporting, `POST /api/session/{id}/auto_spools`, CPU texture job streaming in `POST /api/session/{id}/paint`, and Studio UI controls (**AI Clay / Texture Quantize** mode pill, **Auto-Pick Spools from Texture** button, color-source badge, and edge-subdivision toggle).
+- **Texture Quantizer Test Suite** (`tests/test_texture_painter.py`): Added 11 CPU tests verifying CIEDE2000 reference pairs, zero-torch isolation, synthetic textured GLB checkerboard + diagonal stripe recovery, conformal manifold edge subdivision, UV seam and degenerate face preservation, multi-material OBJ+MTL and PBR GLB scenes, vertex-colored PLY, deterministic `--auto-spools`, `SwapPlanner` micro-island reduction, FastAPI upload/paint/3MF export, and CLI round-trip with `inspect-3mf`.
+
 ## [1.1.0] - 2026-12-13
 
 ### Added
