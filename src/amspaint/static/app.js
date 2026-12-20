@@ -23,6 +23,15 @@ const state = {
   colorSourceKind: 'none',
   paintMode: 'ai', // 'ai' | 'texture'
   subdivideEdges: true,
+  matcherBackend: 'auto',
+  autoSymmetry: true,
+  regions: [],
+  objectName: '',
+  painterBackend: '',
+  symmetryScore: 0,
+  canRecolorize: false,
+  vlmReady: false,
+  cudaAvailable: false,
   wireframe: false,
   turntable: false,
   showPlate: true,
@@ -122,7 +131,12 @@ const el = {
   chkSubdivideEdges: document.getElementById('chk-subdivide-edges'),
   textureSourceNote: document.getElementById('texture-source-note'),
   viewPresetBtns: document.querySelectorAll('#view-preset-group .seg-btn'),
+  painterEngineBtns: document.querySelectorAll('#painter-engine-group .seg-btn'),
+  chkAutoSymmetry: document.getElementById('chk-auto-symmetry'),
+  paintStylePrompt: document.getElementById('paint-style-prompt'),
   btnAutoPaint: document.getElementById('btn-auto-paint'),
+  btnRecolorize: document.getElementById('btn-recolorize'),
+  paintActionRow: document.querySelector('.paint-action-row'),
   paintProgressWrap: document.getElementById('paint-progress-wrap'),
   paintProgressBar: document.getElementById('paint-progress-bar'),
   paintStatusMsg: document.getElementById('paint-status-msg'),
@@ -142,6 +156,8 @@ const el = {
   flushGramsVal: document.getElementById('flush-grams-val'),
   spoolUsageList: document.getElementById('spool-usage-list'),
   btnResetRaw: document.getElementById('btn-reset-raw'),
+  detectedObjectBanner: document.getElementById('detected-object-banner'),
+  partsList: document.getElementById('parts-list'),
   regionSummaryTag: document.getElementById('region-summary-tag'),
   regionInfo: document.getElementById('region-info'),
   regionRecolorStrip: document.getElementById('region-recolor-strip'),
@@ -181,6 +197,45 @@ function showToast(message, isError = false) {
 
 function setStatusHint(text) {
   el.statusHint.textContent = text;
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function safeHexColor(hex, fallback = '#888888') {
+  const s = String(hex ?? '').trim();
+  return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+}
+
+function updateAutopaintMeta() {
+  if (!el.autopaintMeta) return;
+  if (state.paintMode === 'texture') {
+    el.autopaintMeta.textContent = 'CPU · Texture';
+    return;
+  }
+  if (state.matcherBackend === 'siglip') {
+    el.autopaintMeta.textContent = state.cudaAvailable ? 'SigLIP GPU' : 'SigLIP CPU';
+    return;
+  }
+  el.autopaintMeta.textContent = state.vlmReady
+    ? 'Qwen3-VL'
+    : (state.cudaAvailable ? 'SigLIP GPU' : 'CPU');
+}
+
+function syncRecolorizeButton(forceDisabled = false) {
+  if (!el.btnRecolorize) return;
+  const aiMode = state.paintMode === 'ai';
+  el.btnRecolorize.hidden = !aiMode;
+  el.btnRecolorize.disabled = forceDisabled || !aiMode || !state.canRecolorize;
+  if (el.paintActionRow) {
+    el.paintActionRow.classList.toggle('single', !aiMode);
+  }
 }
 
 function amsBayLabel(slotIdx) {
@@ -1023,6 +1078,8 @@ async function loadEnvironmentAndCatalog() {
     fetchJson('/api/samples'),
   ]);
 
+  state.cudaAvailable = Boolean(health.cuda_available);
+  state.vlmReady = Boolean(health.vlm_ready);
   if (health.cuda_available) {
     el.gpuDot.className = 'dot ok';
     el.gpuStatusText.textContent = `${health.gpu_name} · ${health.vram_free_gb}/${health.vram_total_gb} GB`;
@@ -1030,6 +1087,7 @@ async function loadEnvironmentAndCatalog() {
     el.gpuDot.className = 'dot err';
     el.gpuStatusText.textContent = 'CPU fallback (no CUDA)';
   }
+  updateAutopaintMeta();
 
   if (health.slicers && health.slicers.length > 0) {
     el.slicerStatusText.textContent = `Slicer: ${health.slicers[0].name}`;
@@ -1044,6 +1102,12 @@ async function loadEnvironmentAndCatalog() {
 
   state.samples = samplesData.samples || [];
   el.sampleSelect.innerHTML = '';
+  const customOpt = document.createElement('option');
+  customOpt.value = '';
+  customOpt.textContent = 'Custom file';
+  customOpt.disabled = true;
+  customOpt.hidden = true;
+  el.sampleSelect.appendChild(customOpt);
   for (const s of state.samples) {
     const opt = document.createElement('option');
     opt.value = s.name;
@@ -1070,19 +1134,23 @@ function setPaintMode(mode) {
   const resolved = mode === 'texture' && state.hasTexture ? 'texture' : 'ai';
   state.paintMode = resolved;
   el.paintModeBtns.forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.mode === resolved);
+    const active = btn.dataset.mode === resolved;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
   if (el.aiModeOpts) el.aiModeOpts.hidden = resolved !== 'ai';
   if (el.textureModeOpts) el.textureModeOpts.hidden = resolved !== 'texture';
-  if (el.autopaintMeta) {
-    el.autopaintMeta.textContent = resolved === 'texture' ? 'CPU · Texture' : 'GPU · AI Clay';
-  }
+  updateAutopaintMeta();
+  syncRecolorizeButton();
   if (el.btnAutoPaint) {
     el.btnAutoPaint.textContent = resolved === 'texture' ? 'Quantize Texture' : 'Auto-Paint Mesh';
   }
   if (el.btnResetRaw) {
     el.btnResetRaw.textContent =
       resolved === 'texture' ? 'Reset Raw Quantized Assignment' : 'Reset Raw AI Assignment';
+  }
+  if (state.regions && state.regions.length) {
+    renderPartsList();
   }
 }
 
@@ -1122,6 +1190,7 @@ async function autoPickSpoolsFromTexture() {
       state.rack = data.rack.slots;
       if (state.brushSlot >= state.rack.length) state.brushSlot = 0;
       renderSpoolRack();
+      renderPartsList();
       recolorGeometryFaces();
       showToast(`Auto-picked ${state.rack.length} Bambu spools from ${formatColorSourceLabel(data.color_source_kind)}`);
       setStatusHint(`Auto-picked ${state.rack.length} spools via Lab k-means++`);
@@ -1141,6 +1210,11 @@ async function hydrateSession(sessionState) {
   state.meshMeta = sessionState.mesh_stats;
   state.hoverRegionId = -1;
   state.selectedRegionId = -1;
+  state.regions = sessionState.regions || [];
+  state.objectName = sessionState.object_name || '';
+  state.painterBackend = sessionState.painter_backend || '';
+  state.symmetryScore = sessionState.symmetry_score || 0;
+  state.canRecolorize = Boolean(sessionState.can_recolorize);
   state.undoStack = [];
   state.redoStack = [];
   updateUndoRedoButtons();
@@ -1167,10 +1241,17 @@ async function hydrateSession(sessionState) {
 
   syncColorSourceUI();
   setPaintMode(sessionState.paint_mode || (state.hasTexture ? 'texture' : 'ai'));
+  syncRecolorizeButton();
+
+  el.regionInfo.textContent = 'Click any triangle in Select mode or hover a detected part above to inspect and recolor.';
+  el.regionRecolorStrip.hidden = true;
+  el.regionRecolorStrip.innerHTML = '';
+  el.siglipBars.innerHTML = '';
+  renderPartsList();
 
   if (sessionState.optimize_params) {
     const op = sessionState.optimize_params;
-    el.sliderPurge.value = String(Math.round((op.slider ?? 0.5) * 100));
+    el.sliderPurge.value = String(Math.round((op.slider ?? 0.15) * 100));
     el.sliderPurgeVal.textContent = `${el.sliderPurge.value}%`;
     el.sliderLayerHeight.value = Number(op.layer_height_mm ?? 0.2).toFixed(2);
     el.layerHeightVal.textContent = `${el.sliderLayerHeight.value}mm`;
@@ -1213,6 +1294,7 @@ async function uploadMeshFile(file) {
     fd.append('file', file);
     fd.append('rack_json', JSON.stringify({ name: 'Studio Rack', slots: state.rack }));
     const data = await fetchJson('/api/mesh/upload', { method: 'POST', body: fd });
+    el.sampleSelect.value = '';
     await hydrateSession(data);
   } catch (err) {
     showToast(`Upload failed: ${err.message}`, true);
@@ -1225,6 +1307,7 @@ async function loadProjectFile(file) {
     const fd = new FormData();
     fd.append('file', file);
     const data = await fetchJson('/api/project/load', { method: 'POST', body: fd });
+    el.sampleSelect.value = '';
     await hydrateSession(data);
     showToast(`Restored project ${file.name}`);
   } catch (err) {
@@ -1246,7 +1329,12 @@ function syncActiveSpoolChip() {
     btn.type = 'button';
     btn.className = `qbay-btn${i === state.brushSlot ? ' active' : ''}`;
     btn.title = `${amsBayLabel(i)} · ${sp.name || 'Spool'} (Key ${i + 1})`;
-    btn.innerHTML = `<span class="chip-swatch" style="background:${sp.color_hex}"></span><span>${amsBayLabel(i)}</span>`;
+    const swatch = document.createElement('span');
+    swatch.className = 'chip-swatch';
+    swatch.style.background = safeHexColor(sp.color_hex);
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = amsBayLabel(i);
+    btn.append(swatch, labelSpan);
     btn.addEventListener('click', () => setActiveSpool(i));
     el.quickPalette.appendChild(btn);
   }
@@ -1271,10 +1359,10 @@ function makePresetOptionsHtml(selectedId, fallbackHex) {
     const opts = items
       .map((p) => {
         const sel = p.id === selectedId || (!selectedId && p.color_hex === fallbackHex) ? ' selected' : '';
-        return `<option value="${p.id}"${sel}>${p.name} (${p.color_hex})</option>`;
+        return `<option value="${escapeHtml(p.id)}"${sel}>${escapeHtml(p.name)} (${escapeHtml(p.color_hex)})</option>`;
       })
       .join('');
-    groups.push(`<optgroup label="${series}">${opts}</optgroup>`);
+    groups.push(`<optgroup label="${escapeHtml(series)}">${opts}</optgroup>`);
   }
   return groups.join('');
 }
@@ -1291,20 +1379,25 @@ function renderSpoolRack() {
     const row = document.createElement('div');
     row.className = `spool-row${idx === state.brushSlot ? ' active-bay' : ''}`;
     const hasRef = Boolean(slot.reference_image_b64);
+    const safeHex = safeHexColor(slot.color_hex);
+    const safeRefSrc =
+      typeof slot.reference_image_b64 === 'string' && slot.reference_image_b64.startsWith('data:image/')
+        ? escapeHtml(slot.reference_image_b64)
+        : '';
     row.innerHTML = `
       <div class="spool-top">
         <button class="bay-pill" type="button" title="Select ${slot.ams_label} (Key ${idx + 1})">${slot.ams_label}</button>
-        <input class="spool-color" type="color" value="${slot.color_hex}" title="Custom hex color">
+        <input class="spool-color" type="color" value="${safeHex}" title="Custom hex color">
         <select class="spool-preset" aria-label="Filament preset for ${slot.ams_label}">
-          ${makePresetOptionsHtml(slot.preset_id, slot.color_hex)}
+          ${makePresetOptionsHtml(slot.preset_id, safeHex)}
         </select>
       </div>
       <div class="spool-bottom">
-        <input class="spool-prompt" type="text" value="${(slot.prompt || '').replace(/"/g, '&quot;')}" placeholder="Auto-paint target (e.g. hull, chimney)">
+        <input class="spool-prompt" type="text" value="${escapeHtml(slot.prompt || '')}" placeholder="Auto-paint target (e.g. hull, chimney)">
         <input class="ref-file-input" type="file" accept="image/*" hidden>
         ${
-          hasRef
-            ? `<div class="ref-thumb-wrap"><img class="ref-thumb" src="${slot.reference_image_b64}" alt="Ref"><button class="ref-clear" type="button" title="Remove reference image">&times;</button></div>`
+          hasRef && safeRefSrc
+            ? `<div class="ref-thumb-wrap"><img class="ref-thumb" src="${safeRefSrc}" alt="Ref"><button class="ref-clear" type="button" title="Remove reference image">&times;</button></div>`
             : `<button class="ref-btn" type="button" title="Upload visual reference image for SigLIP matching">+Img</button>`
         }
       </div>
@@ -1350,6 +1443,7 @@ function renderSpoolRack() {
       slot.preset_id = null;
       recolorGeometryFaces();
       syncActiveSpoolChip();
+      renderPartsList();
     });
     colorInput.addEventListener('change', () => pushRackToSession());
 
@@ -1368,6 +1462,7 @@ function renderSpoolRack() {
         colorInput.value = p.color_hex;
         recolorGeometryFaces();
         syncActiveSpoolChip();
+        renderPartsList();
         pushRackToSession();
       }
     });
@@ -1401,6 +1496,7 @@ async function applyRackSize(count) {
   }));
   if (state.brushSlot >= state.rack.length) state.brushSlot = 0;
   renderSpoolRack();
+  renderPartsList();
   recolorGeometryFaces();
   await pushRackToSession();
 }
@@ -1409,8 +1505,9 @@ async function applyRackSize(count) {
 // GPU Auto-Paint + Live SSE Progress
 // ------------------------------------------------------------------
 
-async function startAutoPaint() {
+async function startAutoPaint(recolorizeOnly = false) {
   if (!state.sessionId) return;
+  if (recolorizeOnly && (!state.canRecolorize || state.paintMode !== 'ai')) return;
   if (state.activeJobSource) {
     state.activeJobSource.close();
     state.activeJobSource = null;
@@ -1418,12 +1515,21 @@ async function startAutoPaint() {
 
   pushUndoSnapshot();
   el.btnAutoPaint.disabled = true;
+  syncRecolorizeButton(true);
   el.paintProgressWrap.hidden = false;
   el.paintProgressBar.style.width = '4%';
   el.paintStatusMsg.textContent =
     state.paintMode === 'texture'
       ? 'Starting CPU texture quantizer...'
-      : 'Starting SAM 2.1 + SigLIP pipeline...';
+      : (recolorizeOnly
+          ? 'Re-colorizing existing 3D parts...'
+          : 'Starting SAM 2.1 + AI painting pipeline...');
+
+  const finishJobUi = () => {
+    el.btnAutoPaint.disabled = false;
+    syncRecolorizeButton(false);
+    el.paintProgressWrap.hidden = true;
+  };
 
   try {
     const reqBody = {
@@ -1435,6 +1541,10 @@ async function startAutoPaint() {
       min_faces: parseInt(el.sliderMinFaces.value, 10),
       slider: parseInt(el.sliderPurge.value, 10) / 100.0,
       flush_grams_per_swap: parseFloat(el.sliderFlushGrams?.value || '0.45'),
+      matcher_backend: state.matcherBackend,
+      style_prompt: (el.paintStylePrompt?.value || '').trim(),
+      auto_symmetry: state.autoSymmetry,
+      recolorize_only: Boolean(recolorizeOnly),
     };
     const job = await fetchJson(`/api/session/${state.sessionId}/paint`, {
       method: 'POST',
@@ -1446,7 +1556,12 @@ async function startAutoPaint() {
     state.activeJobSource = es;
 
     es.onmessage = async (ev) => {
-      const payload = JSON.parse(ev.data);
+      let payload;
+      try {
+        payload = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
       const pct = Math.max(4, Math.min(100, Math.round((payload.progress || 0) * 100)));
       el.paintProgressBar.style.width = `${pct}%`;
       el.paintStatusMsg.textContent = payload.message || payload.stage || 'Running...';
@@ -1454,18 +1569,21 @@ async function startAutoPaint() {
       if (payload.status === 'done') {
         es.close();
         state.activeJobSource = null;
-        await refreshSlotsAndState(Boolean(payload.geometry_changed));
-        el.btnAutoPaint.disabled = false;
-        el.btnResetRaw.disabled = false;
-        el.paintProgressWrap.hidden = true;
-        const label = payload.mode === 'texture' ? 'Texture quantized' : 'Auto-Painted';
-        showToast(`${label} in ${Number(payload.elapsed_s || 0).toFixed(2)}s`);
-        setStatusHint(`${label} (${state.nFaces.toLocaleString()} triangles)`);
+        try {
+          await refreshSlotsAndState(Boolean(payload.geometry_changed));
+          el.btnResetRaw.disabled = false;
+          const label = payload.mode === 'texture' ? 'Texture quantized' : 'Auto-Painted';
+          showToast(`${label} in ${Number(payload.elapsed_s || 0).toFixed(2)}s`);
+          setStatusHint(`${label} (${state.nFaces.toLocaleString()} triangles)`);
+        } catch (refreshErr) {
+          showToast(`Failed to refresh paint result: ${refreshErr.message}`, true);
+        } finally {
+          finishJobUi();
+        }
       } else if (payload.status === 'error') {
         es.close();
         state.activeJobSource = null;
-        el.btnAutoPaint.disabled = false;
-        el.paintProgressWrap.hidden = true;
+        finishJobUi();
         showToast(`Auto-Paint error: ${payload.error || payload.message}`, true);
       }
     };
@@ -1473,13 +1591,11 @@ async function startAutoPaint() {
     es.onerror = () => {
       es.close();
       state.activeJobSource = null;
-      el.btnAutoPaint.disabled = false;
-      el.paintProgressWrap.hidden = true;
+      finishJobUi();
       showToast('Paint progress stream disconnected.', true);
     };
   } catch (err) {
-    el.btnAutoPaint.disabled = false;
-    el.paintProgressWrap.hidden = true;
+    finishJobUi();
     showToast(`Auto-Paint launch failed: ${err.message}`, true);
   }
 }
@@ -1493,7 +1609,16 @@ async function refreshSlotsAndState(forceGeometry = false) {
     renderSpoolRack();
   }
   state.hasPainted = Boolean(st.has_painted);
+  state.hasTexture = Boolean(st.has_texture);
+  state.colorSourceKind = st.color_source_kind || 'none';
   state.meshMeta = st.mesh_stats;
+  state.regions = st.regions || [];
+  state.objectName = st.object_name || '';
+  state.painterBackend = st.painter_backend || '';
+  state.symmetryScore = st.symmetry_score || 0;
+  state.canRecolorize = Boolean(st.can_recolorize);
+  syncColorSourceUI();
+  setPaintMode(st.paint_mode || state.paintMode);
 
   const ms = st.mesh_stats;
   if (ms) {
@@ -1515,6 +1640,7 @@ async function refreshSlotsAndState(forceGeometry = false) {
     state.faceRegions = new Int32Array(fsBuf, 8 + n * 4, n).slice();
     recolorGeometryFaces();
   }
+  renderPartsList();
   updateSwapStatsUI(st.swap_summary);
 }
 
@@ -1667,8 +1793,7 @@ async function mergeSpoolInto(fromSlot, toSlot) {
     }
     state.hasPainted = true;
     el.btnResetRaw.disabled = false;
-    recolorGeometryFaces();
-    updateSwapStatsUI(res.swap_summary);
+    await refreshSlotsAndState();
     showToast(`Merged ${amsBayLabel(fromSlot)} (${res.replaced_count.toLocaleString()} tris) into ${amsBayLabel(toSlot)}`);
   } catch (err) {
     showToast(`Merge failed: ${err.message}`, true);
@@ -1701,6 +1826,7 @@ async function refreshSavedRacksPopover() {
         state.rack = rk.slots;
         if (state.brushSlot >= state.rack.length) state.brushSlot = 0;
         renderSpoolRack();
+        renderPartsList();
         recolorGeometryFaces();
         await pushRackToSession();
         showToast(`Loaded rack "${rk.name}"`);
@@ -1903,6 +2029,130 @@ async function applyHeightRangePaint() {
   }
 }
 
+async function overridePartSlot(regionId, slotIdx) {
+  if (!state.sessionId) return;
+  pushUndoSnapshot();
+  try {
+    const res = await fetchJson(`/api/session/${state.sessionId}/override`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        region_id: regionId,
+        slot: slotIdx,
+        mirror_symmetry: state.autoSymmetry,
+      }),
+    });
+    await refreshSlotsAndState();
+    updateSwapStatsUI(res.swap_summary);
+  } catch (err) {
+    showToast(`Override failed: ${err.message}`, true);
+    throw err;
+  }
+}
+
+function renderPartsList() {
+  if (!el.partsList || !el.detectedObjectBanner) return;
+  const regs = state.regions || [];
+  if (!regs.length) {
+    el.detectedObjectBanner.hidden = true;
+    el.partsList.hidden = true;
+    el.partsList.innerHTML = '';
+    el.regionSummaryTag.textContent = '--';
+    return;
+  }
+
+  const objTitle = state.objectName
+    ? state.objectName
+    : (state.paintMode === 'texture' ? 'Quantized Texture' : 'Segmented Mesh');
+  const symNote = state.symmetryScore >= 0.85 ? ` · Sym ${Math.round(state.symmetryScore * 100)}%` : '';
+  const capNote = regs.length >= 256 ? ' (top 256)' : '';
+  el.detectedObjectBanner.textContent = `${objTitle} · ${regs.length} parts${capNote}${symNote}`;
+  el.detectedObjectBanner.hidden = false;
+  el.regionSummaryTag.textContent = `${regs.length} parts`;
+
+  const prevScrollTop = el.partsList.scrollTop;
+  el.partsList.innerHTML = '';
+  el.partsList.hidden = false;
+
+  regs.forEach((reg) => {
+    const li = document.createElement('li');
+    li.className = `part-row${reg.region_id === state.selectedRegionId ? ' selected' : ''}`;
+    if (reg.symmetric_pair != null) {
+      li.title = `Mirrored with Region #${reg.symmetric_pair}`;
+    }
+
+    const slotObj = state.rack[reg.assigned_slot] || state.rack[0];
+    const partLabel = reg.part_name || `Region #${reg.region_id}`;
+
+    const selBtn = document.createElement('button');
+    selBtn.type = 'button';
+    selBtn.className = 'part-select-btn';
+    const dot = document.createElement('span');
+    dot.className = 'mini-dot';
+    dot.style.background = safeHexColor(slotObj ? slotObj.color_hex : '#888888');
+    const nameSpan = document.createElement('span');
+    nameSpan.textContent = partLabel;
+    selBtn.append(dot, nameSpan);
+    selBtn.addEventListener('click', async () => {
+      await inspectRegionById(reg.region_id);
+    });
+
+    const areaSpan = document.createElement('span');
+    areaSpan.className = 'part-area mono';
+    const pctVal = reg.area_pct != null ? `${Number(reg.area_pct).toFixed(0)}%` : `${Number(reg.area_mm2 || 0).toFixed(0)}`;
+    areaSpan.textContent = pctVal;
+
+    const baySelect = document.createElement('select');
+    baySelect.className = 'part-bay-select';
+    baySelect.setAttribute('aria-label', `Filament bay for ${partLabel}`);
+    state.rack.forEach((sp, idx) => {
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = amsBayLabel(idx);
+      if (idx === reg.assigned_slot) opt.selected = true;
+      baySelect.appendChild(opt);
+    });
+    baySelect.addEventListener('change', async () => {
+      const targetSlot = parseInt(baySelect.value, 10);
+      if (Number.isNaN(targetSlot)) return;
+      try {
+        await overridePartSlot(reg.region_id, targetSlot);
+        if (state.selectedRegionId === reg.region_id) {
+          await inspectRegionById(reg.region_id);
+        }
+        showToast(`Assigned ${partLabel} to ${amsBayLabel(targetSlot)}`);
+      } catch {
+        baySelect.value = String(reg.assigned_slot);
+      }
+    });
+
+    li.addEventListener('mouseenter', () => {
+      state.hoverRegionId = reg.region_id;
+      recolorGeometryFaces();
+    });
+    li.addEventListener('mouseleave', () => {
+      if (state.hoverRegionId === reg.region_id) {
+        state.hoverRegionId = -1;
+        recolorGeometryFaces();
+      }
+    });
+
+    li.append(selBtn, areaSpan, baySelect);
+    el.partsList.appendChild(li);
+  });
+  el.partsList.scrollTop = prevScrollTop;
+}
+
+async function inspectRegionById(regionId) {
+  if (!state.faceRegions) return;
+  for (let f = 0; f < state.faceRegions.length; f += 1) {
+    if (state.faceRegions[f] === regionId) {
+      await inspectHitFace(f, false);
+      return;
+    }
+  }
+}
+
 async function inspectHitFace(faceIndex, altAssign = false) {
   if (!state.sessionId) return;
   try {
@@ -1910,7 +2160,7 @@ async function inspectHitFace(faceIndex, altAssign = false) {
     if (altAssign) {
       pushUndoSnapshot();
       const payload = info.region_id >= 0
-        ? { region_id: info.region_id, slot: state.brushSlot }
+        ? { region_id: info.region_id, slot: state.brushSlot, mirror_symmetry: state.autoSymmetry }
         : { face_indices: [faceIndex], slot: state.brushSlot };
       const res = await fetchJson(`/api/session/${state.sessionId}/override`, {
         method: 'POST',
@@ -1930,12 +2180,17 @@ async function inspectHitFace(faceIndex, altAssign = false) {
 function renderRegionInspector(info) {
   const slotObj = state.rack[info.assigned_slot] || state.rack[0];
   state.selectedRegionId = info.region_id >= 0 ? info.region_id : -1;
+  renderPartsList();
   recolorGeometryFaces();
-  const regText = info.region_id >= 0 ? `Region #${info.region_id}` : `Face #${info.face_index}`;
-  el.regionSummaryTag.textContent = regText;
+  const titleText = info.part_name ? info.part_name : (info.region_id >= 0 ? `Region #${info.region_id}` : `Face #${info.face_index}`);
+  const idBadge = info.region_id >= 0 ? `Region #${info.region_id}` : `Face #${info.face_index}`;
+  el.regionSummaryTag.textContent = info.part_name || idBadge;
+  const symBadge = info.symmetric_pair != null ? ` · Mirror #${escapeHtml(info.symmetric_pair)}` : '';
+  const reasonLine = info.reason ? `<br><span class="muted">${escapeHtml(info.reason)}</span>` : '';
   el.regionInfo.innerHTML = `
-    <strong>${regText}</strong> · <span class="mono">${info.face_count.toLocaleString()}</span> tris · <span class="mono">${info.area_mm2} mm&sup2;</span><br>
-    Bay <strong>${amsBayLabel(info.assigned_slot)}</strong> (${slotObj ? slotObj.name : 'Unknown'})
+    <strong>${escapeHtml(titleText)}</strong> (${escapeHtml(idBadge)}${symBadge})<br>
+    <span class="mono">${Number(info.face_count || 0).toLocaleString()}</span> tris · <span class="mono">${escapeHtml(info.area_mm2)} mm&sup2;</span> ·
+    Bay <strong>${escapeHtml(amsBayLabel(info.assigned_slot))}</strong> (${escapeHtml(slotObj ? slotObj.name : 'Unknown')})${reasonLine}
   `;
 
   el.regionRecolorStrip.innerHTML = '';
@@ -1944,20 +2199,29 @@ function renderRegionInspector(info) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `recolor-btn${idx === info.assigned_slot ? ' current' : ''}`;
-    btn.innerHTML = `<span class="mini-dot" style="background:${sp.color_hex}"></span><span>${amsBayLabel(idx)}</span>`;
+    const dot = document.createElement('span');
+    dot.className = 'mini-dot';
+    dot.style.background = safeHexColor(sp.color_hex);
+    const lbl = document.createElement('span');
+    lbl.textContent = amsBayLabel(idx);
+    btn.append(dot, lbl);
     btn.addEventListener('click', async () => {
       pushUndoSnapshot();
       const payload = info.region_id >= 0
-        ? { region_id: info.region_id, slot: idx }
+        ? { region_id: info.region_id, slot: idx, mirror_symmetry: state.autoSymmetry }
         : { face_indices: [info.face_index], slot: idx };
-      await fetchJson(`/api/session/${state.sessionId}/override`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      await refreshSlotsAndState();
-      info.assigned_slot = idx;
-      renderRegionInspector(info);
+      try {
+        await fetchJson(`/api/session/${state.sessionId}/override`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        await refreshSlotsAndState();
+        info.assigned_slot = idx;
+        renderRegionInspector(info);
+      } catch (err) {
+        showToast(`Override failed: ${err.message}`, true);
+      }
     });
     el.regionRecolorStrip.appendChild(btn);
   });
@@ -1973,11 +2237,19 @@ function renderRegionInspector(info) {
       const pct = Math.min(100, Math.round((score / maxVal) * 100));
       const row = document.createElement('div');
       row.className = 'siglip-row';
-      row.innerHTML = `
-        <span>${amsBayLabel(idx)} ${sp.name.slice(0, 9)}</span>
-        <div class="siglip-bar-track"><div class="siglip-bar-fill" style="width:${pct}%;background:${sp.color_hex}"></div></div>
-        <span class="mono">${score.toFixed(2)}</span>
-      `;
+      const nameEl = document.createElement('span');
+      nameEl.textContent = `${amsBayLabel(idx)} ${sp.name.slice(0, 9)}`;
+      const trackEl = document.createElement('div');
+      trackEl.className = 'siglip-bar-track';
+      const fillEl = document.createElement('div');
+      fillEl.className = 'siglip-bar-fill';
+      fillEl.style.width = `${pct}%`;
+      fillEl.style.background = safeHexColor(sp.color_hex);
+      trackEl.appendChild(fillEl);
+      const scoreEl = document.createElement('span');
+      scoreEl.className = 'mono';
+      scoreEl.textContent = Number(score).toFixed(2);
+      row.append(nameEl, trackEl, scoreEl);
       el.siglipBars.appendChild(row);
     }
   }
@@ -2129,6 +2401,7 @@ function wireEvents() {
       flush_multiplier: p.flush_multiplier,
     });
     renderSpoolRack();
+    renderPartsList();
     await pushRackToSession();
   });
   el.btnRemoveSpool.addEventListener('click', async () => {
@@ -2136,6 +2409,7 @@ function wireEvents() {
     state.rack.pop();
     if (state.brushSlot >= state.rack.length) state.brushSlot = state.rack.length - 1;
     renderSpoolRack();
+    renderPartsList();
     recolorGeometryFaces();
     await pushRackToSession();
   });
@@ -2178,10 +2452,33 @@ function wireEvents() {
   el.viewPresetBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       state.numViews = parseInt(btn.dataset.views, 10);
-      el.viewPresetBtns.forEach((b) => b.classList.toggle('active', b === btn));
+      el.viewPresetBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
     });
   });
-  el.btnAutoPaint.addEventListener('click', startAutoPaint);
+  el.painterEngineBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.matcherBackend = btn.dataset.engine || 'auto';
+      el.painterEngineBtns.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-pressed', active ? 'true' : 'false');
+      });
+      updateAutopaintMeta();
+    });
+  });
+  if (el.chkAutoSymmetry) {
+    el.chkAutoSymmetry.addEventListener('change', () => {
+      state.autoSymmetry = Boolean(el.chkAutoSymmetry.checked);
+    });
+  }
+  el.btnAutoPaint.addEventListener('click', () => startAutoPaint(false));
+  if (el.btnRecolorize) {
+    el.btnRecolorize.addEventListener('click', () => startAutoPaint(true));
+  }
 
   el.sliderPurge.addEventListener('input', () => {
     el.sliderPurgeVal.textContent = `${el.sliderPurge.value}%`;
@@ -2254,9 +2551,10 @@ function wireEvents() {
     if (!hit) {
       if (state.tool === 'select' && state.selectedRegionId >= 0) {
         state.selectedRegionId = -1;
+        renderPartsList();
         recolorGeometryFaces();
-        el.regionSummaryTag.textContent = '--';
-        el.regionInfo.textContent = 'Click any triangle in Select mode to inspect region telemetry and SigLIP scores.';
+        el.regionSummaryTag.textContent = state.regions.length ? `${state.regions.length} parts` : '--';
+        el.regionInfo.textContent = 'Click any triangle in Select mode or hover a detected part above to inspect and recolor.';
         el.regionRecolorStrip.hidden = true;
         el.siglipBars.innerHTML = '';
       }

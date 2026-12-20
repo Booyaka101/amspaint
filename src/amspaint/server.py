@@ -54,9 +54,11 @@ from amspaint.segment.texture_painter import (
 )
 
 if TYPE_CHECKING:
+    from amspaint.segment.sam_lifter import SegmentationResult
     from amspaint.segment.siglip_matcher import SpoolTarget
 
 DEFAULT_SAM2_MODEL_ID = "facebook/sam2.1-hiera-large"
+DEFAULT_VLM_MODEL_ID = "Qwen/Qwen3-VL-4B-Instruct"
 DEFAULT_SIGLIP_MODEL_ID = "google/siglip-base-patch16-384"
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -235,8 +237,16 @@ def inspect_environment() -> dict[str, Any]:
         opengl_renderer = f"error: {exc}"
 
     sam_cache = _hf_model_cache_status(DEFAULT_SAM2_MODEL_ID, hf_home)
+    vlm_cache = _hf_model_cache_status(DEFAULT_VLM_MODEL_ID, hf_home)
     siglip_cache = _hf_model_cache_status(DEFAULT_SIGLIP_MODEL_ID, hf_home)
     slicers = detect_slicers()
+
+    try:
+        from amspaint.segment.vlm_painter import is_qwen_vl_available
+
+        vlm_ready = bool(cuda_available and vlm_cache["cached"] and is_qwen_vl_available())
+    except Exception:
+        vlm_ready = False
 
     return {
         "version": __version__,
@@ -253,7 +263,8 @@ def inspect_environment() -> dict[str, Any]:
         "opengl_renderer": opengl_renderer,
         "hf_home": str(hf_home),
         "default_hf_home_exists": DEFAULT_HF_HOME.exists(),
-        "models": [sam_cache, siglip_cache],
+        "vlm_ready": vlm_ready,
+        "models": [sam_cache, vlm_cache, siglip_cache],
         "slicers": slicers,
     }
 
@@ -305,6 +316,8 @@ class _LightweightSegmentation:
     num_regions: int
     regions: list[TextureRegionInfo]
     view_label_maps: list[np.ndarray] = field(default_factory=list)
+    symmetry_score: float = 0.0
+    symmetric_pairs: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -316,6 +329,9 @@ class _LightweightMatchResult:
     region_scores: dict[int, dict[int, float]]
     region_reasons: dict[int, str]
     active_slots: list[int] = field(default_factory=list)
+    region_names: dict[int, str] = field(default_factory=dict)
+    object_name: str = ""
+    backend_used: str = "texture"
 
 
 @dataclass(slots=True)
@@ -525,55 +541,105 @@ def execute_paint_pipeline(
     layer_height_mm: float = 0.20,
     min_faces: int = 12,
     min_area_mm2: float = 4.0,
-    slider: float = 0.5,
+    slider: float = 0.15,
     flush_grams_per_swap: float = 0.45,
+    matcher_backend: Literal["auto", "qwen_vl", "siglip"] = "auto",
+    style_prompt: str = "",
+    auto_symmetry: bool = True,
+    existing_segmentation: SegmentationResult | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> PaintPipelineResult:
-    """Run ModernGL multi-view -> SAM 2.1 3D lifting -> SigLIP matching -> Swap optimization."""
+    """Run ModernGL -> SAM 2.1 3D lifting -> Qwen3-VL / SigLIP matching -> Swap optimization."""
     from amspaint.render.moderngl_views import RenderConfig, render_multiview
-    from amspaint.segment.sam_lifter import Sam2MeshLifter, SamLifterConfig
-    from amspaint.segment.siglip_matcher import MatchConfig, SiglipRegionMatcher
+    from amspaint.segment.vlm_painter import (
+        QwenVLPainter,
+        VlmPaintConfig,
+        is_qwen_vl_available,
+    )
 
     t0 = time.perf_counter()
 
-    # 1. Multi-view ModernGL render
-    emit_progress(progress_cb, "render", 0.02, f"Rendering {num_views} Fibonacci sphere views...")
-    render_cfg = RenderConfig(num_views=num_views, image_size=image_size)
-    views = render_multiview(
-        bundle.proxy_mesh,
-        config=render_cfg,
-        progress_cb=lambda _s, f, m: emit_progress(progress_cb, "render", 0.02 + 0.18 * f, m),
-    )
+    if matcher_backend == "qwen_vl":
+        if not is_qwen_vl_available(require_cached=False):
+            raise RuntimeError("Qwen3-VL requires a CUDA GPU and transformers Qwen3VL support.")
+        use_vlm = True
+    elif matcher_backend == "siglip":
+        use_vlm = False
+    else:
+        use_vlm = is_qwen_vl_available(require_cached=True)
 
-    # 2. SAM 2.1 segmentation & 3D lifting
-    emit_progress(progress_cb, "sam", 0.20, "Running SAM 2.1 multi-view segmentation...")
-    lifter = Sam2MeshLifter()
-    try:
-        seg = lifter.segment_mesh_views(
+    views: list[Any] = []
+    if existing_segmentation is not None:
+        seg = existing_segmentation
+        emit_progress(progress_cb, "sam", 0.35, f"Reusing {seg.num_regions} segmented 3D parts...")
+        if not use_vlm:
+            views = render_multiview(
+                bundle.proxy_mesh,
+                config=RenderConfig(num_views=min(8, num_views), image_size=min(512, image_size)),
+            )
+    else:
+        from amspaint.segment.sam_lifter import Sam2MeshLifter, SamLifterConfig
+
+        # 1. Multi-view ModernGL render
+        emit_progress(progress_cb, "render", 0.02, f"Rendering {num_views} Fibonacci sphere views...")
+        render_cfg = RenderConfig(num_views=num_views, image_size=image_size)
+        views = render_multiview(
             bundle.proxy_mesh,
-            views,
-            config=SamLifterConfig(),
-            norm_scale=bundle.norm_scale,
-            progress_cb=lambda _s, f, m: emit_progress(progress_cb, "sam", 0.20 + 0.45 * f, m),
+            config=render_cfg,
+            progress_cb=lambda _s, f, m: emit_progress(progress_cb, "render", 0.02 + 0.18 * f, m),
         )
-    finally:
-        lifter.unload()
 
-    # 3. SigLIP region-to-spool matching
-    emit_progress(progress_cb, "siglip", 0.66, "Matching 3D regions to AMS spools with SigLIP...")
+        # 2. SAM 2.1 segmentation & 3D lifting
+        emit_progress(progress_cb, "sam", 0.20, "Running SAM 2.1 multi-view segmentation...")
+        lifter = Sam2MeshLifter()
+        try:
+            seg = lifter.segment_mesh_views(
+                bundle.proxy_mesh,
+                views,
+                config=SamLifterConfig(auto_symmetry=auto_symmetry),
+                norm_scale=bundle.norm_scale,
+                progress_cb=lambda _s, f, m: emit_progress(progress_cb, "sam", 0.20 + 0.45 * f, m),
+            )
+        finally:
+            lifter.unload()
+
+    # 3. Region-to-spool matching (Qwen3-VL Set-of-Mark primary, SigLIP fallback)
     targets = rack_to_spool_targets(rack)
-    matcher = SiglipRegionMatcher()
-    try:
-        match_res = matcher.match_regions(
-            bundle.proxy_mesh,
-            views,
-            seg,
-            targets,
-            config=MatchConfig(),
-            progress_cb=lambda _s, f, m: emit_progress(progress_cb, "siglip", 0.66 + 0.24 * f, m),
-        )
-    finally:
-        matcher.unload()
+    match_start = 0.40 if existing_segmentation is not None else 0.66
+    match_span = 0.89 - match_start
+
+    if use_vlm:
+        emit_progress(progress_cb, "vlm", match_start, "Painting 3D parts holistically with Qwen3-VL...")
+        painter = QwenVLPainter()
+        try:
+            match_res = painter.paint_regions(
+                bundle.proxy_mesh,
+                seg,
+                targets,
+                config=VlmPaintConfig(
+                    style_prompt=style_prompt,
+                    enforce_symmetry=auto_symmetry,
+                ),
+                progress_cb=lambda _s, f, m: emit_progress(progress_cb, "vlm", match_start + match_span * f, m),
+            )
+        finally:
+            painter.unload()
+    else:
+        from amspaint.segment.siglip_matcher import MatchConfig, SiglipRegionMatcher
+
+        emit_progress(progress_cb, "siglip", match_start, "Matching 3D regions to AMS spools with SigLIP...")
+        matcher = SiglipRegionMatcher()
+        try:
+            match_res = matcher.match_regions(
+                bundle.proxy_mesh,
+                views,
+                seg,
+                targets,
+                config=MatchConfig(),
+                progress_cb=lambda _s, f, m: emit_progress(progress_cb, "siglip", match_start + match_span * f, m),
+            )
+        finally:
+            matcher.unload()
 
     # 4. Project proxy labels back to full-resolution mesh if decimated
     if bundle.is_decimated:
@@ -692,12 +758,18 @@ class StudioSession:
     layer_height_mm: float = 0.20
     min_faces: int = 12
     min_area_mm2: float = 4.0
-    slider: float = 0.5
+    slider: float = 0.15
     flush_grams_per_swap: float = 0.45
     regions: list[dict[str, Any]] = field(default_factory=list)
     region_scores: dict[int, dict[int, float]] = field(default_factory=dict)
     region_slots: dict[int, int] = field(default_factory=dict)
     manual_face_overrides: dict[int, int] = field(default_factory=dict)
+    cached_segmentation: SegmentationResult | None = None
+    cached_seg_symmetry: bool = True
+    object_name: str = ""
+    painter_backend: str = ""
+    symmetry_score: float = 0.0
+    symmetric_pairs: list[tuple[int, int]] = field(default_factory=list)
     before_stats: SwapStats | None = None
     after_stats: SwapStats | None = None
     merged_island_count: int = 0
@@ -794,6 +866,13 @@ class StudioSession:
             },
             "swap_summary": self.swap_summary(),
             "regions": self.regions,
+            "object_name": self.object_name,
+            "painter_backend": self.painter_backend,
+            "symmetry_score": self.symmetry_score,
+            "symmetric_pairs": [list(pair) for pair in self.symmetric_pairs],
+            "can_recolorize": (
+                self.cached_segmentation is not None and self.paint_mode == "ai"
+            ),
         }
 
 
@@ -809,6 +888,8 @@ class PaintJob:
     message: str = "Queued"
     elapsed_s: float = 0.0
     error: str | None = None
+    mode: str = ""
+    geometry_changed: bool = False
     events: list[dict[str, Any]] = field(default_factory=list)
     subscribers: list[queue.Queue[dict[str, Any]]] = field(default_factory=list)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -845,6 +926,10 @@ def _publish_job_event(job: PaintJob, payload: dict[str, Any]) -> None:
             job.elapsed_s = float(payload["elapsed_s"])
         if "error" in payload:
             job.error = payload["error"]
+        if "mode" in payload:
+            job.mode = str(payload["mode"])
+        if "geometry_changed" in payload:
+            job.geometry_changed = bool(payload["geometry_changed"])
         job.events.append(payload)
         for sub in list(job.subscribers):
             try:
@@ -867,8 +952,12 @@ class PaintRequest(BaseModel):
     layer_height_mm: float = Field(0.20, gt=0.02, le=1.0)
     min_faces: int = Field(12, ge=0, le=5000)
     min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
-    slider: float = Field(0.5, ge=0.0, le=1.0)
+    slider: float = Field(0.15, ge=0.0, le=1.0)
     flush_grams_per_swap: float = Field(0.45, ge=0.0, le=10.0)
+    matcher_backend: Literal["auto", "qwen_vl", "siglip"] = "auto"
+    style_prompt: str = Field("", max_length=500)
+    auto_symmetry: bool = True
+    recolorize_only: bool = False
 
 
 class AutoSpoolsRequest(BaseModel):
@@ -877,7 +966,7 @@ class AutoSpoolsRequest(BaseModel):
 
 
 class OptimizeRequest(BaseModel):
-    slider: float = Field(0.5, ge=0.0, le=1.0)
+    slider: float = Field(0.15, ge=0.0, le=1.0)
     min_faces: int = Field(12, ge=0, le=5000)
     min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
     layer_height_mm: float = Field(0.20, gt=0.02, le=1.0)
@@ -889,6 +978,7 @@ class OverrideRequest(BaseModel):
     region_id: int | None = None
     face_indices: list[int] | None = None
     slot: int = Field(..., ge=0, le=15)
+    mirror_symmetry: bool = False
 
 
 class SmartFillRequest(BaseModel):
@@ -940,7 +1030,7 @@ SAMPLE_PRESETS: dict[str, dict[str, Any]] = {
         "description": "Keenan Crane watertight swim-ring duck (70 mm)",
         "license": "CC0 1.0",
         "spools": [
-            ("bambu_pla_basic_yellow", "torus swim ring, round float tube"),
+            ("bambu_pla_basic_yellow", "torus swim ring, round float tube, main body"),
             ("bambu_pla_basic_orange", "duck head, flat wide beak bill"),
             ("bambu_pla_matte_charcoal", "pointed tail tip, rear hump"),
             ("bambu_pla_basic_jade_white", "chest contour, neck base"),
@@ -1293,9 +1383,20 @@ def create_app(
                     raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
             rack_snapshot = session.rack
             src_bundle = session.source_bundle or session.bundle
+            has_cached_seg = (
+                session.cached_segmentation is not None
+                and len(session.cached_segmentation.face_regions) == len(src_bundle.proxy_mesh.faces)
+            )
 
         try:
-            resolved_mode = resolve_paint_mode(req.mode, src_bundle, rack_snapshot)
+            resolved_mode = resolve_paint_mode(
+                req.mode,
+                src_bundle,
+                rack_snapshot,
+                has_explicit_prompts=(
+                    True if (req.recolorize_only and req.mode == "auto" and has_cached_seg) else None
+                ),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if req.auto_spools is not None and resolved_mode != "texture":
@@ -1303,8 +1404,13 @@ def create_app(
                 status_code=400,
                 detail="auto_spools requires texture mode on a textured or vertex-colored mesh.",
             )
+        if req.recolorize_only and resolved_mode != "ai":
+            raise HTTPException(
+                status_code=400,
+                detail="recolorize_only requires AI mode.",
+            )
 
-        job = PaintJob(job_id=uuid.uuid4().hex[:12], session_id=session_id)
+        job = PaintJob(job_id=uuid.uuid4().hex[:12], session_id=session_id, mode=resolved_mode)
         jobs.put(job.job_id, job)
 
         def _worker() -> None:
@@ -1327,6 +1433,16 @@ def create_app(
             try:
                 with session.lock:
                     prev_faces = len(session.bundle.full_mesh.faces)
+                    existing_seg: SegmentationResult | None = None
+                    if (
+                        resolved_mode == "ai"
+                        and req.recolorize_only
+                        and session.cached_segmentation is not None
+                        and session.cached_seg_symmetry == req.auto_symmetry
+                        and len(session.cached_segmentation.face_regions)
+                        == len(src_bundle.proxy_mesh.faces)
+                    ):
+                        existing_seg = session.cached_segmentation
                 if resolved_mode == "texture":
                     res = execute_texture_paint_pipeline(
                         src_bundle,
@@ -1359,6 +1475,10 @@ def create_app(
                         min_area_mm2=req.min_area_mm2,
                         slider=req.slider,
                         flush_grams_per_swap=req.flush_grams_per_swap,
+                        matcher_backend=req.matcher_backend,
+                        style_prompt=req.style_prompt.strip(),
+                        auto_symmetry=req.auto_symmetry,
+                        existing_segmentation=existing_seg,
                         progress_cb=lambda st, fr, msg: _publish_job_event(
                             job,
                             {
@@ -1382,6 +1502,8 @@ def create_app(
                         session.rack = res.rack
                     session.paint_mode = resolved_mode
                     session.planner = res.planner
+                    session.cached_segmentation = res.segmentation if resolved_mode == "ai" else None
+                    session.cached_seg_symmetry = req.auto_symmetry
                     session.face_regions = res.full_face_regions
                     session.raw_face_slots = res.raw_face_slots
                     session.face_slots = res.optimization.updated_face_slots.copy()
@@ -1391,6 +1513,10 @@ def create_app(
                     session.min_area_mm2 = req.min_area_mm2
                     session.slider = req.slider
                     session.flush_grams_per_swap = req.flush_grams_per_swap
+                    session.object_name = res.match_result.object_name
+                    session.painter_backend = res.match_result.backend_used
+                    session.symmetry_score = res.segmentation.symmetry_score
+                    session.symmetric_pairs = list(res.segmentation.symmetric_pairs)
                     session.manual_face_overrides.clear()
                     session.before_stats = res.optimization.before_stats
                     session.after_stats = res.optimization.after_stats
@@ -1403,13 +1529,26 @@ def create_app(
                     session.region_slots = {
                         int(rid): int(s) for rid, s in res.match_result.region_slots.items()
                     }
+                    sym_partner: dict[int, int] = {}
+                    for a, b in res.segmentation.symmetric_pairs:
+                        sym_partner[a] = b
+                        sym_partner[b] = a
+                    total_reg_area = max(
+                        sum(r.area_mm2 for r in res.segmentation.regions),
+                        1e-8,
+                    )
                     session.regions = [
                         {
                             "region_id": r.region_id,
+                            "part_name": res.match_result.region_names.get(
+                                r.region_id, f"Region #{r.region_id}"
+                            ),
                             "face_count": r.face_count,
                             "area_mm2": round(r.area_mm2, 2),
+                            "area_pct": round(100.0 * r.area_mm2 / total_reg_area, 1),
                             "assigned_slot": session.region_slots.get(r.region_id, 0),
                             "reason": res.match_result.region_reasons.get(r.region_id, ""),
+                            "symmetric_pair": sym_partner.get(r.region_id),
                         }
                         for r in res.segmentation.regions[:256]
                     ]
@@ -1461,6 +1600,8 @@ def create_app(
                 "message": job.message,
                 "elapsed_s": job.elapsed_s,
                 "error": job.error,
+                "mode": job.mode,
+                "geometry_changed": job.geometry_changed,
             }
 
     @app.get("/api/job/{job_id}/events")
@@ -1535,8 +1676,16 @@ def create_app(
         session = _require_session(session_id)
         with session.lock:
             if req.region_id is not None:
-                indices = np.flatnonzero(session.face_regions == req.region_id)
-                _apply_manual_face_slots(session, indices, req.slot, region_id=req.region_id)
+                target_rids = [req.region_id]
+                if req.mirror_symmetry:
+                    for a, b in session.symmetric_pairs:
+                        if a == req.region_id and b not in target_rids:
+                            target_rids.append(b)
+                        elif b == req.region_id and a not in target_rids:
+                            target_rids.append(a)
+                for rid in target_rids:
+                    indices = np.flatnonzero(session.face_regions == rid)
+                    _apply_manual_face_slots(session, indices, req.slot, region_id=rid)
             elif req.face_indices:
                 _apply_manual_face_slots(session, req.face_indices, req.slot)
             else:
@@ -1621,12 +1770,21 @@ def create_app(
                     detail=f"Slots must be in 0..{n_slots - 1}.",
                 )
             if req.from_slot == req.to_slot:
-                return {"replaced_count": 0, "swap_summary": session.swap_summary()}
+                return {
+                    "replaced_count": 0,
+                    "swap_summary": session.swap_summary(),
+                    "regions": session.regions,
+                }
             indices = np.flatnonzero(session.face_slots == req.from_slot)
             applied = _apply_manual_face_slots(session, indices, req.to_slot)
+            for reg in session.regions:
+                if reg.get("assigned_slot") == req.from_slot:
+                    reg["assigned_slot"] = req.to_slot
+                    reg["reason"] = "manual merge"
             return {
                 "replaced_count": int(applied.size),
                 "swap_summary": session.swap_summary(),
+                "regions": session.regions,
             }
 
     @app.post("/api/session/{session_id}/slots")
@@ -1688,9 +1846,13 @@ def create_app(
                 face_count = 1
                 area_mm2 = float(session.planner.tri_area[face_index])
                 scores = {}
+            region_meta = next((r for r in session.regions if r.get("region_id") == region_id), None)
             return {
                 "face_index": face_index,
                 "region_id": region_id,
+                "part_name": region_meta.get("part_name") if region_meta else None,
+                "reason": region_meta.get("reason") if region_meta else None,
+                "symmetric_pair": region_meta.get("symmetric_pair") if region_meta else None,
                 "assigned_slot": assigned_slot,
                 "face_count": face_count,
                 "area_mm2": round(area_mm2, 3),

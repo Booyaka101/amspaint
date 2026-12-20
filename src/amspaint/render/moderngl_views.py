@@ -216,6 +216,105 @@ def _orthographic(half_extent: float, aspect: float, near: float, far: float) ->
     return mat
 
 
+def _build_projection_matrix(
+    *,
+    camera_distance: float,
+    fov_deg: float,
+    projection: Literal["perspective", "orthographic"],
+    ortho_half_extent: float,
+    aspect: float,
+) -> np.ndarray:
+    near = 0.05
+    far = max(20.0, camera_distance * 4.0)
+    if projection == "orthographic":
+        return _orthographic(ortho_half_extent, aspect, near, far)
+    return _perspective(fov_deg, aspect, near, far)
+
+
+def _build_camera_views(
+    directions: list[np.ndarray],
+    *,
+    camera_distance: float,
+    fov_deg: float,
+    projection: Literal["perspective", "orthographic"],
+    ortho_half_extent: float,
+    aspect: float,
+    up_axis: Literal["z", "y"],
+) -> list[CameraView]:
+    target = np.zeros(3, dtype=np.float64)
+    up = (
+        np.array([0.0, 0.0, 1.0], dtype=np.float64)
+        if up_axis == "z"
+        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    )
+    proj = _build_projection_matrix(
+        camera_distance=camera_distance,
+        fov_deg=fov_deg,
+        projection=projection,
+        ortho_half_extent=ortho_half_extent,
+        aspect=aspect,
+    )
+    views: list[CameraView] = []
+    for idx, direction in enumerate(directions):
+        eye = direction * float(camera_distance)
+        view_mat = _look_at(eye, target, up)
+        views.append(
+            CameraView(
+                view_index=idx,
+                eye=eye.astype(np.float32),
+                target=target.astype(np.float32),
+                up=up.astype(np.float32),
+                view_matrix=view_mat,
+                proj_matrix=proj,
+            )
+        )
+    return views
+
+
+def _spherical_direction(cos_eq: float, sin_eq: float, polar: float, up_axis: Literal["z", "y"]) -> np.ndarray:
+    if up_axis == "z":
+        return np.array([cos_eq, sin_eq, polar], dtype=np.float64)
+    return np.array([cos_eq, polar, sin_eq], dtype=np.float64)
+
+
+def turntable_views(
+    azimuths_deg: tuple[float, ...] = (35.0, 125.0, 215.0, 305.0),
+    *,
+    elevation_deg: float = 22.0,
+    camera_distance: float = 3.55,
+    fov_deg: float = 40.0,
+    projection: Literal["perspective", "orthographic"] = "perspective",
+    ortho_half_extent: float = 1.25,
+    aspect: float = 1.0,
+    up_axis: Literal["z", "y"] = "z",
+) -> list[CameraView]:
+    """Generate canonical upright turntable viewpoints for multi-angle inspection."""
+    if not azimuths_deg:
+        raise ValueError("azimuths_deg must not be empty")
+
+    elev_rad = math.radians(elevation_deg)
+    cos_el = math.cos(elev_rad)
+    sin_el = math.sin(elev_rad)
+    directions = [
+        _spherical_direction(
+            math.cos(math.radians(az_deg)) * cos_el,
+            math.sin(math.radians(az_deg)) * cos_el,
+            sin_el,
+            up_axis,
+        )
+        for az_deg in azimuths_deg
+    ]
+    return _build_camera_views(
+        directions,
+        camera_distance=camera_distance,
+        fov_deg=fov_deg,
+        projection=projection,
+        ortho_half_extent=ortho_half_extent,
+        aspect=aspect,
+        up_axis=up_axis,
+    )
+
+
 def fibonacci_sphere_views(
     num_views: int = 16,
     *,
@@ -231,49 +330,29 @@ def fibonacci_sphere_views(
         raise ValueError("num_views must be >= 1")
 
     golden_angle = math.pi * (3.0 - math.sqrt(5.0))
-    target = np.zeros(3, dtype=np.float64)
-    up = (
-        np.array([0.0, 0.0, 1.0], dtype=np.float64)
-        if up_axis == "z"
-        else np.array([0.0, 1.0, 0.0], dtype=np.float64)
-    )
-
-    near = 0.05
-    far = max(20.0, camera_distance * 4.0)
-    if projection == "orthographic":
-        proj = _orthographic(ortho_half_extent, aspect, near, far)
-    else:
-        proj = _perspective(fov_deg, aspect, near, far)
-
-    views: list[CameraView] = []
+    directions: list[np.ndarray] = []
     for idx in range(num_views):
         # Midpoint sampling avoids exact poles while maintaining uniform area spacing
         polar = 1.0 - 2.0 * ((idx + 0.5) / float(num_views))
         radius_eq = math.sqrt(max(0.0, 1.0 - polar * polar))
         theta = golden_angle * idx
-        if up_axis == "z":
-            direction = np.array(
-                [math.cos(theta) * radius_eq, math.sin(theta) * radius_eq, polar],
-                dtype=np.float64,
-            )
-        else:
-            direction = np.array(
-                [math.cos(theta) * radius_eq, polar, math.sin(theta) * radius_eq],
-                dtype=np.float64,
-            )
-        eye = direction * float(camera_distance)
-        view_mat = _look_at(eye, target, up)
-        views.append(
-            CameraView(
-                view_index=idx,
-                eye=eye.astype(np.float32),
-                target=target.astype(np.float32),
-                up=up.astype(np.float32),
-                view_matrix=view_mat,
-                proj_matrix=proj,
+        directions.append(
+            _spherical_direction(
+                math.cos(theta) * radius_eq,
+                math.sin(theta) * radius_eq,
+                polar,
+                up_axis,
             )
         )
-    return views
+    return _build_camera_views(
+        directions,
+        camera_distance=camera_distance,
+        fov_deg=fov_deg,
+        projection=projection,
+        ortho_half_extent=ortho_half_extent,
+        aspect=aspect,
+        up_axis=up_axis,
+    )
 
 
 class ModernGLRenderer:
@@ -335,6 +414,7 @@ class ModernGLRenderer:
         *,
         config: RenderConfig | None = None,
         face_colors: np.ndarray | None = None,
+        cameras: list[CameraView] | None = None,
         progress_cb: ProgressCallback | None = None,
     ) -> list[RenderedView]:
         """Render face-ID, view-space normal, and shaded maps from Fibonacci viewpoints."""
@@ -398,15 +478,21 @@ class ModernGLRenderer:
             ],
         )
 
-        cameras = fibonacci_sphere_views(
-            cfg.num_views,
-            camera_distance=cfg.camera_distance,
-            fov_deg=cfg.fov_deg,
-            projection=cfg.projection,
-            ortho_half_extent=cfg.ortho_half_extent,
-            aspect=1.0,
-            up_axis=cfg.up_axis,
+        cameras = (
+            cameras
+            if cameras is not None
+            else fibonacci_sphere_views(
+                cfg.num_views,
+                camera_distance=cfg.camera_distance,
+                fov_deg=cfg.fov_deg,
+                projection=cfg.projection,
+                ortho_half_extent=cfg.ortho_half_extent,
+                aspect=1.0,
+                up_axis=cfg.up_axis,
+            )
         )
+        if not cameras:
+            raise ValueError("cameras must not be empty")
 
         if cfg.double_sided:
             self.ctx.disable(moderngl.CULL_FACE)
@@ -503,6 +589,7 @@ def render_multiview(
     *,
     config: RenderConfig | None = None,
     face_colors: np.ndarray | None = None,
+    cameras: list[CameraView] | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> list[RenderedView]:
     """Convenience wrapper that creates a standalone ModernGLRenderer and renders all views."""
@@ -512,5 +599,6 @@ def render_multiview(
             mesh,
             config=cfg,
             face_colors=face_colors,
+            cameras=cameras,
             progress_cb=progress_cb,
         )

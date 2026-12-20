@@ -30,13 +30,18 @@ def _fake_execute_paint_pipeline(
     min_area_mm2=4.0,
     slider=0.5,
     flush_grams_per_swap=0.45,
+    matcher_backend="auto",
+    style_prompt="",
+    auto_symmetry=True,
+    existing_segmentation=None,
     progress_cb=None,
 ) -> server_mod.PaintPipelineResult:
     """Fast deterministic mock for CPU API tests without GPU inference."""
     if progress_cb:
         progress_cb("render", 0.1, "Mock render")
         progress_cb("sam", 0.5, "Mock SAM")
-        progress_cb("siglip", 0.8, "Mock SigLIP")
+        stage = "siglip" if matcher_backend == "siglip" else "vlm"
+        progress_cb(stage, 0.8, "Mock VLM")
 
     mesh = bundle.full_mesh
     cz = mesh.triangles_center[:, 2]
@@ -46,19 +51,27 @@ def _fake_execute_paint_pipeline(
     # Inject small noisy slot-2 islands so island cleanup produces measurable swap savings
     raw_slots[::90] = min(2, len(rack.slots) - 1)
 
-    regions = compute_region_metadata(bundle.proxy_mesh, [], face_regions[: len(bundle.proxy_mesh.faces)], 2)
-    seg = SegmentationResult(
-        face_regions=face_regions[: len(bundle.proxy_mesh.faces)],
-        num_regions=2,
-        regions=regions,
-        view_label_maps=[],
-    )
+    if existing_segmentation is not None:
+        seg = existing_segmentation
+    else:
+        regions = compute_region_metadata(bundle.proxy_mesh, [], face_regions[: len(bundle.proxy_mesh.faces)], 2)
+        seg = SegmentationResult(
+            face_regions=face_regions[: len(bundle.proxy_mesh.faces)],
+            num_regions=2,
+            regions=regions,
+            view_label_maps=[],
+            symmetric_pairs=[(0, 1)] if auto_symmetry else [],
+            symmetry_score=0.92 if auto_symmetry else 0.0,
+        )
     match_res = MatchResult(
         face_slots=raw_slots,
         region_slots={0: 0, 1: 1},
         region_scores={0: {0: 0.91, 1: 0.12}, 1: {0: 0.14, 1: 0.88}},
-        region_reasons={0: "siglip", 1: "siglip"},
+        region_reasons={0: "qwen3-vl: lower base", 1: "qwen3-vl: top cap"},
         active_slots=[0, 1],
+        region_names={0: "lower base", 1: "top cap"},
+        object_name="test widget",
+        backend_used="siglip" if matcher_backend == "siglip" else "qwen_vl",
     )
     planner = SwapPlanner(
         vertices=np.asarray(mesh.vertices, dtype=np.float64),
@@ -93,10 +106,18 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
     client = TestClient(app)
 
     # 1. Root UI, health, presets, and samples
-    assert client.get("/").status_code == 200
+    root_resp = client.get("/")
+    assert root_resp.status_code == 200
+    assert 'id="btn-mode-texture"' in root_resp.text
+    assert 'id="btn-auto-spools"' in root_resp.text
+    assert 'id="painter-engine-group"' in root_resp.text
+    assert 'id="btn-recolorize"' in root_resp.text
+    assert 'id="parts-list"' in root_resp.text
     health = client.get("/api/health").json()
     assert "python_version" in health
+    assert "vlm_ready" in health
     assert "models" in health
+    assert any("Qwen3-VL" in m["repo_id"] for m in health["models"])
 
     presets = client.get("/api/presets?slots=4").json()
     assert len(presets["presets"]) >= 40
@@ -151,14 +172,35 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
         time.sleep(0.05)
     assert job_data["status"] == "done"
 
-    # Binary face_slots + inspect_face
+    # Binary face_slots + named region state + fast recolorize check + inspect_face
     fs_resp = client.get(f"/api/session/{sid}/face_slots")
     assert fs_resp.status_code == 200
     fs_hdr = np.frombuffer(fs_resp.content[:8], dtype=np.int32)
     assert int(fs_hdr[0]) == n_faces
 
+    painted_state = client.get(f"/api/session/{sid}/state").json()
+    assert painted_state["can_recolorize"] is True
+    assert painted_state["object_name"] == "test widget"
+    assert painted_state["painter_backend"] == "qwen_vl"
+    assert any(r.get("part_name") == "lower base" for r in painted_state["regions"])
+    assert all(0.0 <= r.get("area_pct", 0.0) <= 100.0 for r in painted_state["regions"])
+
+    recolor_resp = client.post(
+        f"/api/session/{sid}/paint",
+        json={"num_views": 8, "recolorize_only": True, "style_prompt": "bright matte"},
+    )
+    assert recolor_resp.status_code == 200
+    rc_job_id = recolor_resp.json()["job_id"]
+    for _ in range(40):
+        rc_job = client.get(f"/api/job/{rc_job_id}").json()
+        if rc_job["status"] in ("done", "error"):
+            break
+        time.sleep(0.05)
+    assert rc_job["status"] == "done"
+
     insp = client.get(f"/api/session/{sid}/inspect_face/0").json()
     assert insp["region_id"] in (0, 1)
+    assert insp["part_name"] in ("lower base", "top cap")
     assert insp["scores"] is not None
 
     # 5. Live island-slider re-optimization
@@ -226,8 +268,17 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
     )
     assert rep_res.status_code == 200
     assert rep_res.json()["replaced_count"] >= 1
+    assert any(r["assigned_slot"] == 2 and r["reason"] == "manual merge" for r in rep_res.json()["regions"])
     usage_after = {u["slot_index"]: u["face_count"] for u in rep_res.json()["swap_summary"]["spool_usage"]}
     assert usage_after[3] == 0
+
+    same_rep = client.post(
+        f"/api/session/{sid}/replace_slot",
+        json={"from_slot": 2, "to_slot": 2},
+    )
+    assert same_rep.status_code == 200
+    assert same_rep.json()["replaced_count"] == 0
+    assert "regions" in same_rep.json()
 
     # Restore slot 3 override for export roundtrip check below
     client.post(f"/api/session/{sid}/override", json={"region_id": 1, "slot": 3})
@@ -262,3 +313,132 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
     del_rack = client.delete("/api/racks/Dragon%20AMS")
     assert del_rack.status_code == 200
     assert not any(r["name"] == "Dragon AMS" for r in client.get("/api/racks").json()["racks"])
+
+
+def _wait_job(client: TestClient, job_id: str, max_polls: int = 80) -> dict:
+    data = {}
+    for _ in range(max_polls):
+        data = client.get(f"/api/job/{job_id}").json()
+        if data["status"] in ("done", "error"):
+            return data
+        time.sleep(0.05)
+    return data
+
+
+def test_texture_mode_api_and_validation(tmp_path: Path, monkeypatch) -> None:
+    app = server_mod.create_app(examples_dir=EXAMPLES_DIR, racks_path=tmp_path / "racks.json")
+    client = TestClient(app)
+
+    # 1. Untextured mesh rejects texture-only endpoints cleanly
+    box = trimesh.creation.box(extents=(16.0, 16.0, 16.0))
+    plain_resp = client.post(
+        "/api/mesh/upload",
+        files={"file": ("plain_box.stl", box.export(file_type="stl"), "application/octet-stream")},
+    )
+    assert plain_resp.status_code == 200
+    plain_sid = plain_resp.json()["session_id"]
+    assert plain_resp.json()["has_texture"] is False
+    assert plain_resp.json()["paint_mode"] == "ai"
+
+    assert client.post(f"/api/session/{plain_sid}/auto_spools", json={"num_spools": 4}).status_code == 400
+    assert client.post(f"/api/session/{plain_sid}/paint", json={"mode": "texture"}).status_code == 400
+    assert client.post(f"/api/session/{plain_sid}/paint", json={"mode": "ai", "auto_spools": 4}).status_code == 400
+    assert client.post(
+        f"/api/session/{plain_sid}/paint",
+        json={"mode": "ai", "style_prompt": "x" * 501},
+    ).status_code == 422
+
+    # 2. Vertex-colored PLY enables Texture Mode and Auto-Pick Spools
+    colored = trimesh.creation.box(extents=(20.0, 20.0, 20.0))
+    vc = np.zeros((len(colored.vertices), 4), dtype=np.uint8)
+    vc[:, 3] = 255
+    top_mask = colored.vertices[:, 2] >= 0.0
+    vc[top_mask, :3] = [220, 40, 40]
+    vc[~top_mask, :3] = [20, 160, 80]
+    colored.visual.vertex_colors = vc
+    ply_bytes = colored.export(file_type="ply")
+
+    tex_resp = client.post(
+        "/api/mesh/upload",
+        files={"file": ("two_tone.ply", ply_bytes, "application/octet-stream")},
+    )
+    assert tex_resp.status_code == 200
+    tex_state = tex_resp.json()
+    tex_sid = tex_state["session_id"]
+    assert tex_state["has_texture"] is True
+    assert tex_state["color_source_kind"] == "vertex_color"
+    assert tex_state["paint_mode"] == "texture"
+
+    pick_resp = client.post(f"/api/session/{tex_sid}/auto_spools", json={"num_spools": 4})
+    assert pick_resp.status_code == 200
+    assert pick_resp.json()["color_source_kind"] == "vertex_color"
+    assert len(pick_resp.json()["rack"]["slots"]) == 4
+
+    # recolorize_only is rejected in texture mode
+    assert client.post(
+        f"/api/session/{tex_sid}/paint",
+        json={"mode": "texture", "recolorize_only": True},
+    ).status_code == 400
+
+    paint_resp = client.post(
+        f"/api/session/{tex_sid}/paint",
+        json={"mode": "texture", "subdivide_edges": True, "slider": 0.15},
+    )
+    assert paint_resp.status_code == 200
+    assert paint_resp.json()["mode"] == "texture"
+    done = _wait_job(client, paint_resp.json()["job_id"])
+    assert done["status"] == "done"
+    assert done["mode"] == "texture"
+
+    st_after = client.get(f"/api/session/{tex_sid}/state").json()
+    assert st_after["has_painted"] is True
+    assert st_after["paint_mode"] == "texture"
+    assert st_after["painter_backend"] == "texture"
+    assert st_after["can_recolorize"] is False
+    assert len(st_after["regions"]) >= 1
+
+    # 3. Mirror symmetry override & recolorize_only reuse in AI mode
+    captured: list[dict] = []
+
+    def _capturing_fake(*args, **kwargs):
+        captured.append(
+            {
+                "matcher_backend": kwargs.get("matcher_backend"),
+                "style_prompt": kwargs.get("style_prompt"),
+                "auto_symmetry": kwargs.get("auto_symmetry"),
+                "reused_seg": kwargs.get("existing_segmentation") is not None,
+            }
+        )
+        return _fake_execute_paint_pipeline(*args, **kwargs)
+
+    monkeypatch.setattr(server_mod, "execute_paint_pipeline", _capturing_fake)
+    p1 = client.post(
+        f"/api/session/{plain_sid}/paint",
+        json={"mode": "ai", "matcher_backend": "auto", "style_prompt": "  sleek matte  ", "auto_symmetry": True},
+    )
+    assert p1.status_code == 200
+    assert _wait_job(client, p1.json()["job_id"])["status"] == "done"
+    assert captured[-1] == {
+        "matcher_backend": "auto",
+        "style_prompt": "sleek matte",
+        "auto_symmetry": True,
+        "reused_seg": False,
+    }
+
+    p2 = client.post(
+        f"/api/session/{plain_sid}/paint",
+        json={"mode": "auto", "recolorize_only": True, "auto_symmetry": True},
+    )
+    assert p2.status_code == 200
+    assert _wait_job(client, p2.json()["job_id"])["status"] == "done"
+    assert captured[-1]["reused_seg"] is True
+
+    # Mirror symmetry overrides both region 0 and its paired region 1
+    ov_sym = client.post(
+        f"/api/session/{plain_sid}/override",
+        json={"region_id": 0, "slot": 2, "mirror_symmetry": True},
+    )
+    assert ov_sym.status_code == 200
+    reg_map = {r["region_id"]: r["assigned_slot"] for r in ov_sym.json()["regions"]}
+    assert reg_map[0] == 2
+    assert reg_map[1] == 2
