@@ -2,6 +2,18 @@
 
 All notable changes to AMSPaint are documented in this file.
 
+## [1.3.0] - 2026-12-20
+
+### Added
+- **Qwen3-VL Set-of-Mark Painting Engine** (`src/amspaint/segment/vlm_painter.py`, `src/amspaint/segment/__init__.py`): Added `QwenVLPainter` (`Qwen/Qwen3-VL-4B-Instruct`) with a 2x2 color-coded Set-of-Mark sheet renderer, alphabetic region labels, `textbbox`-sized cross-platform badges, case-insensitive `<think>` stripping with `JSONDecoder.raw_decode`, longest-first spool matching, reference-image support, and automatic fallback to `SiglipRegionMatcher`. Kept `sam_lifter`, `siglip_matcher`, and `vlm_painter` lazy-loaded so CPU Texture Quantize mode stays isolated from PyTorch and Transformers.
+- **Bilateral Symmetry & Consolidation** (`src/amspaint/segment/sam_lifter.py`, `src/amspaint/render/moderngl_views.py`): Added `detect_bilateral_symmetry`, `clean_and_consolidate_regions`, and turntable viewpoint rendering (sharing camera helpers with Fibonacci sphere views) for consistent multi-view part grouping and mirrored painting.
+- **CLI & API Controls** (`src/amspaint/cli.py`, `src/amspaint/server.py`): Added validated `--engine {auto,qwen_vl,siglip}`, `--style`, and `--symmetry/--no-symmetry` CLI flags plus `engine=` and `object=` summary output. Added `matcher_backend`, `style_prompt` (`max_length=500`), `auto_symmetry`, and `recolorize_only` (reusing cached 3D segmentation in AI mode, rejecting texture mode with HTTP 400), `mirror_symmetry` on `/override`, `vlm_ready` and Qwen3-VL cache reporting in `/api/health`, `"vlm"` SSE stage emission, and `mode`/`geometry_changed` on `/api/job/{id}`.
+- **Studio Parts Inspector & VLM UI** (`src/amspaint/static/`): Added Painter Engine (`Qwen3-VL` / `SigLIP`) toggle, Symmetry Lock checkbox, optional style prompt, `Re-Colorize` button (hidden in Texture Quantize mode), and Parts & Inspector list with detected object banner, named regions, hover highlights, and per-part bay dropdowns with scroll preservation.
+- **VLM & API Test Coverage** (`tests/test_vlm_painter.py`, `tests/test_cli.py`, `tests/test_server_api.py`): Added CPU unit tests covering JSON wrapper parsing, bay resolution, symmetry mirroring, camera validation, CLI `--mode`/`--engine` rejection, Texture + VLM mode switching, `recolorize_only` reuse/rejection, `style_prompt` validation, and `replace_slot` region sync.
+
+### Fixed
+- **Security, Resilience & Responsive Layout** (`src/amspaint/segment/_model_base.py`, `src/amspaint/server.py`, `src/amspaint/static/`): Added CUDA `float16` fallback when `bfloat16` is unsupported, escaped HTML and validated hex/data-URI inputs in Studio UI rendering (`escapeHtml`, `safeHexColor`), hardened SSE job teardown so buttons never stick disabled, synced `#sample-select` to `Custom file` on upload/project load, and fixed horizontal clipping and menubar overlap at `<=960px` viewports.
+
 ## [1.2.1] - 2026-12-20
 
 ### Fixed
