@@ -60,16 +60,18 @@ def test_detect_bilateral_symmetry_finds_rotated_and_aligned_planes() -> None:
     assert mirror_pca is not None
     assert score_pca > 0.90
 
-    # Strongly lopsided mesh should fail symmetry check
+    # Chiral 3D cluster of unequal non-coplanar boxes (distinct PCA eigenvalues, no mirror plane)
     asym = trimesh.util.concatenate(
         [
-            trimesh.creation.box(extents=(10.0, 10.0, 10.0)),
-            trimesh.creation.icosphere(subdivisions=2, radius=7.0).apply_translation([12.0, 4.0, 2.0]),
+            trimesh.creation.box(extents=(14.0, 6.0, 4.0)).subdivide().subdivide(),
+            trimesh.creation.box(extents=(4.0, 12.0, 5.0)).subdivide().subdivide().apply_translation([9.0, 5.0, 0.0]),
+            trimesh.creation.box(extents=(5.0, 4.0, 16.0)).subdivide().subdivide().apply_translation([9.0, 11.0, 8.0]),
+            trimesh.creation.box(extents=(7.0, 9.0, 5.0)).subdivide().subdivide().apply_translation([-5.0, -7.0, 6.0]),
         ]
     )
     mirror_asym, score_asym = detect_bilateral_symmetry(asym, min_score=0.90)
     assert mirror_asym is None
-    assert score_asym < 0.90
+    assert score_asym < 0.50
 
 
 def test_clean_and_consolidate_regions_merges_smooth_and_preserves_creases() -> None:
