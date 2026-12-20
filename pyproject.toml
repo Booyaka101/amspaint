@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "amspaint"
-version = "1.1.0"
+version = "1.2.0"
 description = "Offline GPU multi-color 3D mesh auto-painting studio for Bambu Studio and OrcaSlicer .3mf workflows."
 readme = "README.md"
 requires-python = ">=3.12"
