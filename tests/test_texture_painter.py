@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import struct
 import subprocess
 import sys
 import time
@@ -17,15 +19,25 @@ from typer.testing import CliRunner
 import amspaint.server as server_mod
 from amspaint.cli import app as cli_app
 from amspaint.export.bambu_3mf import read_bambu_3mf
-from amspaint.mesh.loader import load_and_prepare_mesh
+from amspaint.mesh.loader import (
+    MaterialTexture,
+    MeshColorSource,
+    _combine_submeshes_and_colors,
+    load_and_prepare_mesh,
+)
 from amspaint.optimize.swap_planner import SwapPlanner
 from amspaint.presets.spools import parse_spools_spec
 from amspaint.segment.texture_painter import (
     TexturePaintConfig,
+    _apply_wrap,
+    _weld_geometric_vertices,
+    auto_pick_spools,
     auto_pick_spools_for_bundle,
     ciede2000,
     paint_textured_mesh,
+    sample_triangle_colors,
     srgb_to_lab,
+    subdivide_color_edges,
 )
 
 runner = CliRunner()
@@ -650,3 +662,199 @@ def test_cli_texture_mode_worked_example_and_inspect_3mf(tmp_path: Path) -> None
     trimesh.creation.box(extents=(10.0, 10.0, 10.0)).export(stl_path)
     res_bad = runner.invoke(cli_app, ["paint", str(stl_path), "--mode", "texture"])
     assert res_bad.exit_code != 0
+
+    # --auto-spools out of range must fail cleanly
+    res_low = runner.invoke(cli_app, ["paint", str(glb_path), "--mode", "texture", "--auto-spools", "2"])
+    assert res_low.exit_code != 0
+    res_high = runner.invoke(cli_app, ["paint", str(glb_path), "--mode", "texture", "--auto-spools", "20"])
+    assert res_high.exit_code != 0
+
+
+# ---------------------------------------------------------------------------
+# Edge-Case Regression Tests (Alpha Cutout, Wrap Modes, Non-Square, Mixed Scenes)
+# ---------------------------------------------------------------------------
+
+
+def test_alpha_cutout_does_not_bleed_transparent_white() -> None:
+    """Triangles mixing uniform opaque pixels and alpha=0 cutout pixels must keep the opaque color."""
+    tex = np.zeros((16, 16, 4), dtype=np.uint8)
+    tex[:, :8] = [193, 46, 31, 255]  # u < 0.5 -> opaque Bambu Red
+    tex[:, 8:] = [0, 0, 0, 0]  # u >= 0.5 -> fully transparent cutout
+    img = Image.fromarray(tex, mode="RGBA")
+    faces = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int64)
+    uv = np.array(
+        [
+            [0.1, 0.5],
+            [0.8, 0.5],
+            [0.1, 0.6],  # face 0: mixed opaque red + transparent cutout
+            [0.6, 0.2],
+            [0.9, 0.2],
+            [0.7, 0.8],  # face 1: fully transparent -> composites over white
+        ],
+        dtype=np.float64,
+    )
+    src = MeshColorSource(
+        kind="uv_texture",
+        uv=uv,
+        materials=[MaterialTexture(name="cutout", image_rgba=img)],
+        face_material_ids=np.array([0, 0], dtype=np.int32),
+    )
+    dom_lab, spread = sample_triangle_colors(faces, src)
+    red_lab = srgb_to_lab(np.array([[193, 46, 31]], dtype=np.uint8))[0]
+    white_lab = srgb_to_lab(np.array([[255, 255, 255]], dtype=np.uint8))[0]
+    assert float(ciede2000(dom_lab[0], red_lab)) < 0.5
+    assert float(spread[0]) == pytest.approx(0.0, abs=1e-6)
+    assert float(ciede2000(dom_lab[1], white_lab)) < 0.5
+
+
+def test_gltf_sampler_wrap_modes_and_nonsquare_textures(tmp_path: Path) -> None:
+    """Verify glTF wrapS/wrapT (CLAMP_TO_EDGE, MIRRORED_REPEAT) and non-square textures."""
+    # Direct _apply_wrap checks
+    np.testing.assert_allclose(_apply_wrap(np.array([-0.3, 0.5, 1.4]), "clamp"), [0.0, 0.5, 1.0])
+    np.testing.assert_allclose(_apply_wrap(np.array([-0.25, 0.5, 1.25]), "repeat"), [0.75, 0.5, 0.25])
+    np.testing.assert_allclose(
+        _apply_wrap(np.array([-0.25, 0.5, 1.25, 2.25]), "mirrored_repeat"),
+        [0.25, 0.5, 0.75, 0.25],
+    )
+
+    # Non-square 64x16 texture: left half Red, right half Blue; top half opaque, bottom half Green/Yellow
+    ns_arr = np.zeros((16, 64, 4), dtype=np.uint8)
+    ns_arr[:8, :32] = [193, 46, 31, 255]  # top-left (u<0.5, v>0.5): Red
+    ns_arr[:8, 32:] = [0, 86, 184, 255]  # top-right (u>0.5, v>0.5): Blue
+    ns_arr[8:, :32] = [0, 174, 66, 255]  # bottom-left (u<0.5, v<0.5): Green
+    ns_arr[8:, 32:] = [244, 238, 42, 255]  # bottom-right (u>0.5, v<0.5): Yellow
+    img = Image.fromarray(ns_arr, mode="RGBA")
+
+    box = trimesh.creation.box(extents=(10.0, 10.0, 10.0))
+    # Place UVs at (u=1.35, v=1.25):
+    # - with wrapS=CLAMP_TO_EDGE -> u=1.0 (right half: Blue/Yellow)
+    # - with wrapT=MIRRORED_REPEAT -> v=0.75 (top half: Red/Blue) -> sampled pixel must be Blue!
+    uv = np.full((len(box.vertices), 2), [1.35, 1.25], dtype=np.float64)
+    box.visual = trimesh.visual.TextureVisuals(
+        uv=uv,
+        material=trimesh.visual.material.PBRMaterial(name="clamp_mirror_mat", baseColorTexture=img),
+    )
+    glb_path = tmp_path / "wrapped_nonsquare.glb"
+    box.export(glb_path)
+
+    # Inject explicit glTF 2.0 sampler (wrapS=33071 CLAMP_TO_EDGE, wrapT=33648 MIRRORED_REPEAT)
+    raw = bytearray(glb_path.read_bytes())
+    jlen = struct.unpack_from("<I", raw, 12)[0]
+    jobj = json.loads(raw[20 : 20 + jlen].decode("utf-8"))
+    jobj["samplers"] = [{"wrapS": 33071, "wrapT": 33648}]
+    jobj["textures"][0]["sampler"] = 0
+    new_j = json.dumps(jobj).encode("utf-8")
+    while len(new_j) % 4 != 0:
+        new_j += b" "
+    bin_chunk = bytes(raw[20 + jlen :])
+    total_len = 12 + 8 + len(new_j) + len(bin_chunk)
+    glb_path.write_bytes(
+        struct.pack("<III", 0x46546C67, 2, total_len)
+        + struct.pack("<II", len(new_j), 0x4E4F534A)
+        + new_j
+        + bin_chunk
+    )
+
+    bundle = load_and_prepare_mesh(glb_path)
+    assert bundle.color_source.materials[0].wrap_s == "clamp"
+    assert bundle.color_source.materials[0].wrap_t == "mirrored_repeat"
+
+    rack = parse_spools_spec("#C12E1F;#0056B8;#00AE42;#F4EE2A")
+    res = paint_textured_mesh(bundle, rack, config=TexturePaintConfig(subdivide_edges=False))
+    assert set(res.active_slots) == {1}  # Blue
+
+
+def test_mixed_uv_vertex_and_face_color_submeshes() -> None:
+    """Scene combining uv_texture, vertex_color, and face_color submeshes keeps all three distinct."""
+    b1 = trimesh.creation.box(extents=(10.0, 10.0, 10.0))
+    img_g = Image.fromarray(np.full((4, 4, 4), [0, 174, 66, 255], dtype=np.uint8), mode="RGBA")
+    b1.visual = trimesh.visual.TextureVisuals(
+        uv=np.zeros((len(b1.vertices), 2), dtype=np.float64),
+        material=trimesh.visual.material.PBRMaterial(baseColorTexture=img_g),
+    )
+
+    b2 = trimesh.creation.box(extents=(10.0, 10.0, 10.0))
+    b2.apply_translation([15.0, 0.0, 0.0])
+    b2.visual = trimesh.visual.ColorVisuals(
+        mesh=b2,
+        vertex_colors=np.full((len(b2.vertices), 4), [0, 86, 184, 255], dtype=np.uint8),
+    )
+
+    b3 = trimesh.creation.box(extents=(10.0, 10.0, 10.0))
+    b3.apply_translation([30.0, 0.0, 0.0])
+    b3.visual = trimesh.visual.ColorVisuals(
+        mesh=b3,
+        face_colors=np.full((len(b3.faces), 4), [193, 46, 31, 255], dtype=np.uint8),
+    )
+
+    merged, color_src = _combine_submeshes_and_colors([b1, b2, b3])
+    dom_lab, _ = sample_triangle_colors(merged.faces, color_src)
+    green_lab, blue_lab, red_lab = srgb_to_lab(
+        np.array([[0, 174, 66], [0, 86, 184], [193, 46, 31]], dtype=np.uint8)
+    )
+    assert float(ciede2000(dom_lab[0], green_lab)) < 0.5
+    assert float(ciede2000(dom_lab[12], blue_lab)) < 0.5
+    assert float(ciede2000(dom_lab[24], red_lab)) < 0.5
+
+
+def test_auto_spools_edge_cases_and_server_validation(tmp_path: Path) -> None:
+    """Verify auto_pick_spools pads cleanly when mesh has < N colors and rejects out-of-range N."""
+    red_lab = srgb_to_lab(np.array([[193, 46, 31]], dtype=np.uint8))
+    single_lab = np.repeat(red_lab, 16, axis=0)
+    areas = np.ones(16, dtype=np.float64)
+
+    for n in (1, 4, 16):
+        rk = auto_pick_spools(single_lab, areas, num_spools=n)
+        assert len(rk.slots) == n
+        assert len({s.preset_id for s in rk.slots}) == n
+
+    with pytest.raises(ValueError):
+        auto_pick_spools(single_lab, areas, num_spools=0)
+    with pytest.raises(ValueError):
+        auto_pick_spools(single_lab, areas, num_spools=17)
+
+    # Server must reject auto_spools when mode is ai or mesh is untextured
+    app = server_mod.create_app(racks_path=tmp_path / "racks.json")
+    client = TestClient(app)
+    stl_bytes = trimesh.creation.box(extents=(10.0, 10.0, 10.0)).export(file_type="stl")
+    sid = client.post(
+        "/api/mesh/upload",
+        files={"file": ("plain.stl", stl_bytes, "application/octet-stream")},
+    ).json()["session_id"]
+
+    bad_tex = client.post(f"/api/session/{sid}/paint", json={"mode": "texture"})
+    assert bad_tex.status_code == 400
+    bad_auto_ai = client.post(f"/api/session/{sid}/paint", json={"mode": "auto", "auto_spools": 4})
+    assert bad_auto_ai.status_code == 400
+
+
+def test_conformal_subdivision_seam_jitter_and_face_cap() -> None:
+    """UV-seam twin jitter stays watertight across passes and max_subdivide_faces is strictly honored."""
+    box = trimesh.creation.box(extents=(20.0, 20.0, 20.0)).subdivide()
+    v_raw = box.vertices[box.faces].reshape(-1, 3).copy()
+    f_raw = np.arange(len(v_raw), dtype=np.int64).reshape(-1, 3)
+    rng = np.random.default_rng(7)
+    v_raw += rng.uniform(-2e-9, 2e-9, size=v_raw.shape)
+    uv_raw = np.column_stack(((v_raw[:, 0] + 10.0) / 20.0, (v_raw[:, 1] + 10.0) / 20.0))
+    uv_raw[v_raw[:, 0] > 0.0, 0] += 0.02
+
+    tex = np.zeros((32, 32, 4), dtype=np.uint8)
+    tex[:, :16] = [193, 46, 31, 255]
+    tex[:, 16:] = [0, 86, 184, 255]
+    src = MeshColorSource(
+        kind="uv_texture",
+        uv=uv_raw,
+        materials=[MaterialTexture(image_rgba=Image.fromarray(tex, mode="RGBA"))],
+        face_material_ids=np.zeros(len(f_raw), dtype=np.int32),
+    )
+
+    sv, sf, _, passes = subdivide_color_edges(v_raw, f_raw, src, max_subdivide_depth=2)
+    assert passes >= 1
+    wv, wf = _weld_geometric_vertices(sv, sf)
+    assert trimesh.Trimesh(vertices=wv, faces=wf, process=False).is_watertight
+
+    cap = len(f_raw) + 36
+    _, sf_cap, _, _ = subdivide_color_edges(
+        v_raw, f_raw, src, max_subdivide_faces=cap, max_subdivide_depth=2
+    )
+    assert len(sf_cap) <= cap

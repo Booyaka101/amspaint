@@ -1465,6 +1465,7 @@ async function startAutoPaint() {
         es.close();
         state.activeJobSource = null;
         el.btnAutoPaint.disabled = false;
+        el.paintProgressWrap.hidden = true;
         showToast(`Auto-Paint error: ${payload.error || payload.message}`, true);
       }
     };
@@ -1473,9 +1474,12 @@ async function startAutoPaint() {
       es.close();
       state.activeJobSource = null;
       el.btnAutoPaint.disabled = false;
+      el.paintProgressWrap.hidden = true;
+      showToast('Paint progress stream disconnected.', true);
     };
   } catch (err) {
     el.btnAutoPaint.disabled = false;
+    el.paintProgressWrap.hidden = true;
     showToast(`Auto-Paint launch failed: ${err.message}`, true);
   }
 }
@@ -1545,7 +1549,11 @@ async function runOptimize(resetOverrides = false) {
     recolorGeometryFaces();
     updateSwapStatsUI(data.swap_summary);
     if (resetOverrides) {
-      showToast('Reset to raw AI assignment');
+      showToast(
+        state.paintMode === 'texture'
+          ? 'Reset to raw quantized assignment'
+          : 'Reset to raw AI assignment'
+      );
     }
   } catch (err) {
     showToast(`Optimization failed: ${err.message}`, true);
