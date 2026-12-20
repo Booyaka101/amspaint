@@ -125,7 +125,7 @@ Verified on PyPI and tested live against RTX 4090 (`torch==2.6.0`, `transformers
   processor = Sam2Processor.from_pretrained("facebook/sam2.1-hiera-large")
   model = Sam2Model.from_pretrained("facebook/sam2.1-hiera-large").to("cuda", dtype=torch.bfloat16).eval()
   ```
-  (Note: `Sam2Model` logs a benign informational warning that `sam2_video` config is instantiating `Sam2Model` — verified harmless and all 741 weights load cleanly.)
+  (Note: `Sam2Model` logs a benign informational warning that `sam2_video` config is instantiating `Sam2Model`; verified harmless and all 741 weights load cleanly.)
 - **Verified fast batched AMG inference pattern** (verified shape outputs on RTX 4090):
   1. Preprocess image once: `img_inputs = processor(images=pil_img, return_tensors="pt").to("cuda")` (or `bfloat16` for `pixel_values`).
   2. Compute image embeddings **once per view**:

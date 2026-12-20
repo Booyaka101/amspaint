@@ -31,7 +31,13 @@ from pydantic import BaseModel, Field
 from amspaint import DEFAULT_HF_HOME, __version__, ensure_hf_home
 from amspaint.export.bambu_3mf import export_bambu_3mf
 from amspaint.export.project_io import AmspaintProject
-from amspaint.mesh.loader import MeshBundle, MeshLoadError, MeshStats, load_and_prepare_mesh
+from amspaint.mesh.loader import (
+    MeshBundle,
+    MeshLoadError,
+    MeshStats,
+    emit_progress,
+    load_and_prepare_mesh,
+)
 from amspaint.optimize.swap_planner import OptimizationResult, SwapPlanner, SwapStats
 from amspaint.presets.spools import (
     FILAMENT_PRESETS,
@@ -448,10 +454,6 @@ def execute_texture_paint_pipeline(
     """Run CPU-only UV-texture / vertex-color quantization -> AMS swap optimization."""
     t0 = time.perf_counter()
 
-    def _emit(stage: str, frac: float, msg: str) -> None:
-        if progress_cb is not None:
-            progress_cb(stage, max(0.0, min(1.0, float(frac))), msg)
-
     tex_res = paint_textured_mesh(
         bundle,
         rack,
@@ -459,7 +461,7 @@ def execute_texture_paint_pipeline(
             subdivide_edges=subdivide_edges,
             auto_spools=auto_spools,
         ),
-        progress_cb=lambda s, f, m: _emit(s, 0.05 + 0.85 * f, m),
+        progress_cb=lambda s, f, m: emit_progress(progress_cb, s, 0.05 + 0.85 * f, m),
     )
 
     out_bundle = (
@@ -468,7 +470,7 @@ def execute_texture_paint_pipeline(
         else bundle
     )
 
-    _emit("optimize", 0.92, "Optimizing AMS Z-layer swaps...")
+    emit_progress(progress_cb, "optimize", 0.92, "Optimizing AMS Z-layer swaps...")
     planner = SwapPlanner(
         vertices=np.asarray(out_bundle.full_mesh.vertices, dtype=np.float64),
         faces=np.asarray(out_bundle.full_mesh.faces, dtype=np.int64),
@@ -497,7 +499,7 @@ def execute_texture_paint_pipeline(
     )
 
     elapsed_s = time.perf_counter() - t0
-    _emit("optimize", 1.0, f"Quantized texture in {elapsed_s:.2f}s")
+    emit_progress(progress_cb, "optimize", 1.0, f"Quantized texture in {elapsed_s:.2f}s")
     return PaintPipelineResult(
         bundle=out_bundle,
         segmentation=seg,
@@ -534,21 +536,17 @@ def execute_paint_pipeline(
 
     t0 = time.perf_counter()
 
-    def _emit(stage: str, frac: float, msg: str) -> None:
-        if progress_cb is not None:
-            progress_cb(stage, max(0.0, min(1.0, float(frac))), msg)
-
     # 1. Multi-view ModernGL render
-    _emit("render", 0.02, f"Rendering {num_views} Fibonacci sphere views...")
+    emit_progress(progress_cb, "render", 0.02, f"Rendering {num_views} Fibonacci sphere views...")
     render_cfg = RenderConfig(num_views=num_views, image_size=image_size)
     views = render_multiview(
         bundle.proxy_mesh,
         config=render_cfg,
-        progress_cb=lambda _s, f, m: _emit("render", 0.02 + 0.18 * f, m),
+        progress_cb=lambda _s, f, m: emit_progress(progress_cb, "render", 0.02 + 0.18 * f, m),
     )
 
     # 2. SAM 2.1 segmentation & 3D lifting
-    _emit("sam", 0.20, "Running SAM 2.1 multi-view segmentation...")
+    emit_progress(progress_cb, "sam", 0.20, "Running SAM 2.1 multi-view segmentation...")
     lifter = Sam2MeshLifter()
     try:
         seg = lifter.segment_mesh_views(
@@ -556,13 +554,13 @@ def execute_paint_pipeline(
             views,
             config=SamLifterConfig(),
             norm_scale=bundle.norm_scale,
-            progress_cb=lambda _s, f, m: _emit("sam", 0.20 + 0.45 * f, m),
+            progress_cb=lambda _s, f, m: emit_progress(progress_cb, "sam", 0.20 + 0.45 * f, m),
         )
     finally:
         lifter.unload()
 
     # 3. SigLIP region-to-spool matching
-    _emit("siglip", 0.66, "Matching 3D regions to AMS spools with SigLIP...")
+    emit_progress(progress_cb, "siglip", 0.66, "Matching 3D regions to AMS spools with SigLIP...")
     targets = rack_to_spool_targets(rack)
     matcher = SiglipRegionMatcher()
     try:
@@ -572,14 +570,14 @@ def execute_paint_pipeline(
             seg,
             targets,
             config=MatchConfig(),
-            progress_cb=lambda _s, f, m: _emit("siglip", 0.66 + 0.24 * f, m),
+            progress_cb=lambda _s, f, m: emit_progress(progress_cb, "siglip", 0.66 + 0.24 * f, m),
         )
     finally:
         matcher.unload()
 
     # 4. Project proxy labels back to full-resolution mesh if decimated
     if bundle.is_decimated:
-        _emit("optimize", 0.91, "Projecting labels onto full-resolution mesh...")
+        emit_progress(progress_cb, "optimize", 0.91, "Projecting labels onto full-resolution mesh...")
         full_face_regions = bundle.project_labels_to_full(seg.face_regions)
         raw_face_slots = bundle.project_labels_to_full(match_res.face_slots)
     else:
@@ -587,7 +585,7 @@ def execute_paint_pipeline(
         raw_face_slots = match_res.face_slots.copy()
 
     # 5. Swap optimization
-    _emit("optimize", 0.94, "Optimizing AMS Z-layer swaps...")
+    emit_progress(progress_cb, "optimize", 0.94, "Optimizing AMS Z-layer swaps...")
     planner = SwapPlanner(
         vertices=np.asarray(bundle.full_mesh.vertices, dtype=np.float64),
         faces=np.asarray(bundle.full_mesh.faces, dtype=np.int64),
@@ -603,7 +601,7 @@ def execute_paint_pipeline(
     )
 
     elapsed_s = time.perf_counter() - t0
-    _emit("optimize", 1.0, f"Painted in {elapsed_s:.2f}s")
+    emit_progress(progress_cb, "optimize", 1.0, f"Painted in {elapsed_s:.2f}s")
     return PaintPipelineResult(
         bundle=bundle,
         segmentation=seg,
@@ -1287,17 +1285,24 @@ def create_app(
     @app.post("/api/session/{session_id}/paint")
     def api_start_paint(session_id: str, req: PaintRequest) -> dict[str, Any]:
         session = _require_session(session_id)
-        if req.rack:
-            try:
-                session.rack = SpoolRack.from_dict(req.rack)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
+        with session.lock:
+            if req.rack:
+                try:
+                    session.rack = SpoolRack.from_dict(req.rack)
+                except Exception as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
+            rack_snapshot = session.rack
+            src_bundle = session.source_bundle or session.bundle
 
-        src_bundle = session.source_bundle or session.bundle
         try:
-            resolved_mode = resolve_paint_mode(req.mode, src_bundle, session.rack)
+            resolved_mode = resolve_paint_mode(req.mode, src_bundle, rack_snapshot)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if req.auto_spools is not None and resolved_mode != "texture":
+            raise HTTPException(
+                status_code=400,
+                detail="auto_spools requires texture mode on a textured or vertex-colored mesh.",
+            )
 
         job = PaintJob(job_id=uuid.uuid4().hex[:12], session_id=session_id)
         jobs.put(job.job_id, job)
@@ -1320,11 +1325,12 @@ def create_app(
                 },
             )
             try:
-                prev_faces = len(session.bundle.full_mesh.faces)
+                with session.lock:
+                    prev_faces = len(session.bundle.full_mesh.faces)
                 if resolved_mode == "texture":
                     res = execute_texture_paint_pipeline(
                         src_bundle,
-                        session.rack,
+                        rack_snapshot,
                         subdivide_edges=req.subdivide_edges,
                         auto_spools=req.auto_spools,
                         layer_height_mm=req.layer_height_mm,
@@ -1345,8 +1351,8 @@ def create_app(
                     )
                 else:
                     res = execute_paint_pipeline(
-                        session.bundle,
-                        session.rack,
+                        src_bundle,
+                        rack_snapshot,
                         num_views=req.num_views,
                         layer_height_mm=req.layer_height_mm,
                         min_faces=req.min_faces,
@@ -1792,6 +1798,8 @@ def create_app(
         session.min_faces = proj.min_faces
         session.min_area_mm2 = proj.min_area_mm2
         session.slider = proj.target_swaps_slider
+        session.flush_grams_per_swap = proj.flush_grams_per_swap
+        session.planner.flush_grams_per_swap = proj.flush_grams_per_swap
         session.regions = proj.region_metadata
         return session.to_state_dict()
 

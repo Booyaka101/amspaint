@@ -2,6 +2,15 @@
 
 All notable changes to AMSPaint are documented in this file.
 
+## [1.2.1] - 2026-12-20
+
+### Fixed
+- **Alpha Cutout Color Sampling** (`src/amspaint/segment/texture_painter.py`): Computed default per-triangle CIE Lab means strictly over opaque samples (`alpha >= 0.05`) when opaque samples exist, preventing transparent cutout pixels composited over white from tinting uniform opaque faces.
+- **glTF 2.0 / GLB Sampler Wrap Modes** (`src/amspaint/mesh/loader.py`, `src/amspaint/segment/texture_painter.py`): Added glTF/GLB JSON sampler header extraction so `CLAMP_TO_EDGE` (`33071`) and `MIRRORED_REPEAT` (`33648`) wrap modes are preserved when `trimesh` omits them from `PBRMaterial`, plus exact `mirrored_repeat` UV wrapping.
+- **Mixed Multi-Submesh Scenes** (`src/amspaint/mesh/loader.py`, `src/amspaint/segment/texture_painter.py`): Separated `vertex_color` (`-1`) and `face_color` (`-2`) sentinels in `face_material_ids` so scenes combining UV-textured, vertex-colored, and face-colored submeshes preserve all three sources accurately.
+- **Conformal Subdivision Seam Precision & Cap** (`src/amspaint/segment/texture_painter.py`): Computed 3D edge midpoints from canonical `pos_id` coordinates to keep jittered UV-seam twins watertight across passes, tightened the per-pass face budget to `// 6` so `max_subdivide_faces` is strictly honored, and added a duplicate-hex fallback when padding `auto_pick_spools`.
+- **Server Validation, Thread Safety & Studio UI Polish** (`src/amspaint/server.py`, `src/amspaint/static/`): Rejected `auto_spools` on non-texture paint requests with HTTP 400, snapshotted `session.rack` and `source_bundle` under `session.lock` in `api_start_paint`, restored `flush_grams_per_swap` on `.amspaint` reload, hid the progress bar on paint/SSE errors, and matched reset-raw toast wording to Texture Mode.
+
 ## [1.2.0] - 2026-12-20
 
 ### Added

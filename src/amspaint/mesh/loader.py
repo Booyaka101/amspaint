@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import struct
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -17,7 +19,9 @@ ProgressCallback = Callable[[str, float, str], None]
 
 SUPPORTED_EXTENSIONS = {".stl", ".obj", ".3mf", ".ply", ".off", ".glb", ".gltf"}
 ColorSourceKind = Literal["uv_texture", "vertex_color", "face_color", "none"]
-WrapMode = Literal["repeat", "clamp"]
+WrapMode = Literal["repeat", "clamp", "mirrored_repeat"]
+FACE_MAT_VERTEX_COLOR = -1
+FACE_MAT_FACE_COLOR = -2
 
 
 class MeshLoadError(ValueError):
@@ -123,7 +127,7 @@ class MeshBundle:
         )
 
 
-def _emit(
+def emit_progress(
     progress_cb: ProgressCallback | None,
     stage: str,
     fraction: float,
@@ -137,7 +141,7 @@ def _normalize_rgba_factor(raw: object) -> tuple[float, float, float, float]:
     """Normalize a trimesh PBR/diffuse color factor to RGBA floats in ``[0.0, 1.0]``."""
     if raw is None:
         return (1.0, 1.0, 1.0, 1.0)
-    arr = np.asarray(raw, dtype=np.float64).ravel()
+    arr = np.nan_to_num(np.asarray(raw, dtype=np.float64).ravel(), nan=1.0, posinf=1.0, neginf=0.0)
     if arr.size < 3:
         return (1.0, 1.0, 1.0, 1.0)
     raw_arr = np.asarray(raw)
@@ -150,8 +154,16 @@ def _normalize_rgba_factor(raw: object) -> tuple[float, float, float, float]:
     return (r, g, b, a)
 
 
+def _parse_wrap_value(val: object) -> WrapMode:
+    if val in (33071, "clamp", "CLAMP", "CLAMP_TO_EDGE"):
+        return "clamp"
+    if val in (33648, "mirrored_repeat", "MIRRORED_REPEAT"):
+        return "mirrored_repeat"
+    return "repeat"
+
+
 def _extract_wrap_mode(mat: object, key: str) -> WrapMode:
-    """Extract glTF/OpenGL sampler wrap mode (clamp vs repeat) from material metadata."""
+    """Extract glTF/OpenGL sampler wrap mode (clamp, mirrored_repeat, repeat) from material metadata."""
     val = getattr(mat, key, None)
     if val is None:
         kwargs = getattr(mat, "kwargs", None)
@@ -159,19 +171,95 @@ def _extract_wrap_mode(mat: object, key: str) -> WrapMode:
             val = kwargs.get(key)
             if val is None and isinstance(kwargs.get("sampler"), dict):
                 val = kwargs["sampler"].get(key)
-    if val in (33071, "clamp", "CLAMP", "CLAMP_TO_EDGE"):
-        return "clamp"
-    return "repeat"
+    return _parse_wrap_value(val)
+
+
+def _read_gltf_material_wraps(
+    path: Path,
+) -> tuple[dict[str, tuple[WrapMode, WrapMode]], list[tuple[WrapMode, WrapMode]]]:
+    """Read glTF 2.0 / GLB sampler wrapS/wrapT metadata that trimesh does not attach to PBRMaterial."""
+    suffix = path.suffix.lower()
+    if suffix not in (".glb", ".gltf"):
+        return {}, []
+    try:
+        if suffix == ".glb":
+            with path.open("rb") as fh:
+                header = fh.read(20)
+                if len(header) < 20:
+                    return {}, []
+                magic, _ver, _total, chunk_len, chunk_type = struct.unpack("<5I", header)
+                if magic != 0x46546C67 or chunk_type != 0x4E4F534A:
+                    return {}, []
+                doc = json.loads(fh.read(chunk_len).decode("utf-8"))
+        else:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}, []
+
+    samplers = doc.get("samplers") or []
+    textures = doc.get("textures") or []
+    materials = doc.get("materials") or []
+    if not samplers or not textures or not materials:
+        return {}, []
+
+    by_name: dict[str, tuple[WrapMode, WrapMode]] = {}
+    unnamed: list[tuple[WrapMode, WrapMode]] = []
+    for mat in materials:
+        pbr = mat.get("pbrMetallicRoughness") if isinstance(mat, dict) else None
+        bct = pbr.get("baseColorTexture") if isinstance(pbr, dict) else None
+        tex_idx = bct.get("index") if isinstance(bct, dict) else None
+        if not isinstance(tex_idx, int) or not 0 <= tex_idx < len(textures):
+            continue
+        sampler_idx = textures[tex_idx].get("sampler") if isinstance(textures[tex_idx], dict) else None
+        if isinstance(sampler_idx, int) and 0 <= sampler_idx < len(samplers) and isinstance(samplers[sampler_idx], dict):
+            sampler = samplers[sampler_idx]
+            wraps: tuple[WrapMode, WrapMode] = (
+                _parse_wrap_value(sampler.get("wrapS")),
+                _parse_wrap_value(sampler.get("wrapT")),
+            )
+        else:
+            wraps = ("repeat", "repeat")
+        mname = str(mat.get("name") or "")
+        if mname:
+            by_name[mname] = wraps
+        else:
+            unnamed.append(wraps)
+    return by_name, unnamed
+
+
+def _apply_gltf_wraps(path: Path, color_source: MeshColorSource) -> None:
+    """Attach glTF/GLB sampler wrap modes onto loaded MaterialTexture instances."""
+    if not color_source.materials:
+        return
+    by_name, unnamed = _read_gltf_material_wraps(path)
+    if not by_name and not unnamed:
+        return
+    unnamed_iter = iter(unnamed)
+    all_wraps = list(by_name.values()) + unnamed
+    textured_mats = [m for m in color_source.materials if m.image_rgba is not None]
+    for mat in textured_mats:
+        wraps: tuple[WrapMode, WrapMode] | None = None
+        if mat.name and mat.name in by_name:
+            wraps = by_name[mat.name]
+        elif not mat.name:
+            wraps = next(unnamed_iter, None)
+        if wraps is None and len(textured_mats) == 1 and len(all_wraps) == 1:
+            wraps = all_wraps[0]
+        if wraps is not None:
+            mat.wrap_s, mat.wrap_t = wraps
 
 
 def _to_rgba_u8(arr: np.ndarray) -> np.ndarray:
     """Convert an RGB/RGBA color array to contiguous ``(N, 4)`` uint8 RGBA."""
     c = np.asarray(arr)
+    if c.size == 0:
+        return np.empty((0, 4), dtype=np.uint8)
     if c.ndim == 1:
         c = c[None, :]
     if np.issubdtype(c.dtype, np.floating):
-        scale = 255.0 if float(np.nanmax(c)) <= 1.0 else 1.0
-        c = np.clip(np.round(c * scale), 0, 255).astype(np.uint8)
+        cf = np.nan_to_num(c.astype(np.float64, copy=False), nan=0.0, posinf=1.0, neginf=0.0)
+        scale = 255.0 if float(np.max(cf)) <= 1.0 else 1.0
+        c = np.clip(np.round(cf * scale), 0, 255).astype(np.uint8)
     else:
         c = np.clip(c, 0, 255).astype(np.uint8)
     if c.shape[1] == 3:
@@ -305,10 +393,12 @@ def _combine_submeshes_and_colors(
                 if vc_all is None:
                     vc_all = np.full((total_v, 4), 255, dtype=np.uint8)
                 vc_all[v_pos : v_pos + nv] = svc
+                face_mat_ids[f_pos : f_pos + nf] = FACE_MAT_VERTEX_COLOR
             elif skind == "face_color" and sfc is not None:
                 if fc_all is None:
                     fc_all = np.full((total_f, 4), 255, dtype=np.uint8)
                 fc_all[f_pos : f_pos + nf] = sfc
+                face_mat_ids[f_pos : f_pos + nf] = FACE_MAT_FACE_COLOR
             else:
                 mat_idx = len(materials)
                 materials.append(MaterialTexture(name="default"))
@@ -395,6 +485,7 @@ def _load_raw_mesh_and_colors(path: Path) -> tuple[trimesh.Trimesh, MeshColorSou
 
     if len(mesh.vertices) == 0 or len(mesh.faces) == 0:
         raise MeshLoadError(f"Mesh '{path.name}' has 0 vertices or 0 faces.")
+    _apply_gltf_wraps(path, color_source)
     return mesh, color_source
 
 
@@ -713,13 +804,13 @@ def load_and_prepare_mesh(
 ) -> MeshBundle:
     """Load STL/OBJ/3MF mesh, clean geometry, normalize proxy, and decimate if >threshold."""
     mesh_path = Path(path)
-    _emit(progress_cb, "mesh_load", 0.05, f"Loading {mesh_path.name}...")
+    emit_progress(progress_cb, "mesh_load", 0.05, f"Loading {mesh_path.name}...")
 
     raw, raw_color_source = _load_raw_mesh_and_colors(mesh_path)
     raw_verts = len(raw.vertices)
     raw_faces = len(raw.faces)
 
-    _emit(progress_cb, "mesh_clean", 0.30, f"Cleaning {raw_faces:,} triangles...")
+    emit_progress(progress_cb, "mesh_clean", 0.30, f"Cleaning {raw_faces:,} triangles...")
     if raw_color_source.has_color:
         full_mesh, color_source, degen_removed, dup_removed, manifold_repaired = _clean_colored_mesh(
             raw, raw_color_source
@@ -746,7 +837,7 @@ def load_and_prepare_mesh(
 
     is_decimated = False
     if len(normalized_full.faces) > int(decimate_threshold):
-        _emit(
+        emit_progress(
             progress_cb,
             "mesh_decimate",
             0.65,
@@ -780,7 +871,7 @@ def load_and_prepare_mesh(
         surface_area_mm2=float(full_mesh.area),
     )
 
-    _emit(
+    emit_progress(
         progress_cb,
         "mesh_ready",
         1.0,

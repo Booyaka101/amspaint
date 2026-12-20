@@ -18,7 +18,14 @@ import trimesh
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 
-from amspaint.mesh.loader import MaterialTexture, MeshBundle, MeshColorSource
+from amspaint.mesh.loader import (
+    FACE_MAT_FACE_COLOR,
+    FACE_MAT_VERTEX_COLOR,
+    MaterialTexture,
+    MeshBundle,
+    MeshColorSource,
+    emit_progress,
+)
 from amspaint.presets.spools import (
     FILAMENT_PRESETS,
     FilamentPreset,
@@ -57,16 +64,6 @@ _BARY_7 = np.array(
 
 # All 21 unordered pairs (i < j) among the 7 barycentric samples
 _PAIR_I, _PAIR_J = np.triu_indices(7, k=1)
-
-
-def _emit(
-    progress_cb: ProgressCallback | None,
-    stage: str,
-    fraction: float,
-    message: str,
-) -> None:
-    if progress_cb is not None:
-        progress_cb(stage, max(0.0, min(1.0, float(fraction))), message)
 
 
 # ---------------------------------------------------------------------------
@@ -199,6 +196,14 @@ def ciede2000(
 def _apply_wrap(coords: np.ndarray, mode: str) -> np.ndarray:
     if mode == "clamp":
         return np.clip(coords, 0.0, 1.0)
+    if mode == "mirrored_repeat":
+        # OpenGL / glTF MIRRORED_REPEAT (33648): even tiles keep frac, odd tiles mirror 1 - frac.
+        in_unit = (coords >= 0.0) & (coords <= 1.0)
+        fl = np.floor(coords)
+        frac = coords - fl
+        is_odd = (np.abs(fl.astype(np.int64)) % 2) == 1
+        mirrored = np.where(is_odd, 1.0 - frac, frac)
+        return np.where(in_unit, coords, mirrored)
     # Keep [0, 1] intact so edge coordinates don't wrap 1.0 -> 0.0, while wrapping out-of-range UVs.
     return np.where((coords >= 0.0) & (coords <= 1.0), coords, np.mod(coords, 1.0))
 
@@ -281,7 +286,11 @@ def sample_triangle_colors(
                     )
                     samples_rgb[mask] = rgb_m
                     samples_alpha[mask] = alpha_m
-                elif color_source.vertex_colors is not None:
+                elif mat_idx == FACE_MAT_FACE_COLOR and color_source.face_colors is not None:
+                    fc_m = color_source.face_colors[mask].astype(np.float64) / 255.0
+                    samples_rgb[mask] = fc_m[:, None, :3]
+                    samples_alpha[mask] = fc_m[:, None, 3]
+                elif mat_idx == FACE_MAT_VERTEX_COLOR and color_source.vertex_colors is not None:
                     tri_vc = color_source.vertex_colors[faces[mask]].astype(np.float64) / 255.0
                     rgba_m = np.einsum("sb,fbc->fsc", _BARY_7, tri_vc)
                     samples_rgb[mask] = rgba_m[..., :3]
@@ -317,7 +326,10 @@ def sample_triangle_colors(
     pair_euc_masked = np.where(mask_cutout, 0.0, pair_euc)
     max_euc = pair_euc_masked.max(axis=1)
 
-    dominant_lab = samples_lab.mean(axis=1)
+    # Default dominant Lab uses only opaque samples when present (prevents cutout white bleed)
+    base_weights = np.where(any_opaque[:, None], opaque.astype(np.float64), 1.0)
+    base_denom = np.maximum(base_weights.sum(axis=1, keepdims=True), 1.0)
+    dominant_lab = (samples_lab * base_weights[:, :, None]).sum(axis=1) / base_denom
     max_spread_de = np.zeros(n_faces, dtype=np.float64)
 
     # Compute exact CIEDE2000 spread and medoid-majority dominant color on non-uniform triangles
@@ -445,7 +457,11 @@ def _conformal_subdivide_pass(
     ua = ea[uniq_idx]
     ub = eb[uniq_idx]
 
-    mid_verts = 0.5 * (vertices[ua] + vertices[ub])
+    # Compute 3D midpoints from canonical pos_id coordinates so UV-seam twins stay bit-for-bit coincident
+    first_pos_v = np.empty(n_pos, dtype=np.int64)
+    first_pos_v[pos_id[::-1]] = np.arange(n_verts - 1, -1, -1, dtype=np.int64)
+    canon_verts = vertices[first_pos_v[pos_id]]
+    mid_verts = 0.5 * (canon_verts[ua] + canon_verts[ub])
     new_verts_list.append(mid_verts)
     if color_source.uv is not None:
         new_uv_list.append(0.5 * (color_source.uv[ua] + color_source.uv[ub]))
@@ -641,8 +657,8 @@ def subdivide_color_edges(
         if n_marked == 0:
             break
 
-        # Reserve conservative budget for 1-to-4 + conformal neighbor splits
-        budget = max(0, (int(max_subdivide_faces) - len(cur_f)) // 5)
+        # Reserve conservative budget for 1-to-4 (+3) plus up to 3 conformal neighbor 1-to-2 (+3) splits
+        budget = max(0, (int(max_subdivide_faces) - len(cur_f)) // 6)
         if budget == 0:
             break
         if n_marked > budget:
@@ -652,7 +668,7 @@ def subdivide_color_edges(
             high_contrast[cand_idx[top_order]] = True
             n_marked = budget
 
-        _emit(
+        emit_progress(
             progress_cb,
             "subdivide",
             0.20 + 0.18 * depth,
@@ -816,14 +832,17 @@ def auto_pick_spools(
     # Pad remaining bays with distinct high-contrast Bambu presets if mesh had < num_spools colors
     if len(chosen_presets) < n_req:
         sorted_cands = sorted(candidates, key=lambda p: (_series_rank(p), p.id))
-        for preset in sorted_cands:
-            if len(chosen_presets) >= n_req:
-                break
-            if preset.id in used_ids or preset.color_hex in used_hexes:
-                continue
-            chosen_presets.append(preset)
-            used_ids.add(preset.id)
-            used_hexes.add(preset.color_hex)
+        for allow_dup_hex in (False, True):
+            for preset in sorted_cands:
+                if len(chosen_presets) >= n_req:
+                    break
+                if preset.id in used_ids:
+                    continue
+                if not allow_dup_hex and preset.color_hex in used_hexes:
+                    continue
+                chosen_presets.append(preset)
+                used_ids.add(preset.id)
+                used_hexes.add(preset.color_hex)
 
     slots = [
         SpoolSlot.from_preset(idx, preset, prompt="")
@@ -1026,7 +1045,7 @@ def paint_textured_mesh(
     color_source = bundle.color_source
     tex_cache: dict[int, np.ndarray] = {}
 
-    _emit(
+    emit_progress(
         progress_cb,
         "texture",
         0.08,
@@ -1046,7 +1065,7 @@ def paint_textured_mesh(
             progress_cb=progress_cb,
         )
 
-    _emit(
+    emit_progress(
         progress_cb,
         "texture",
         0.58,
@@ -1056,7 +1075,7 @@ def paint_textured_mesh(
 
     effective_rack = rack
     if cfg.auto_spools is not None:
-        _emit(
+        emit_progress(
             progress_cb,
             "auto_spools",
             0.68,
@@ -1070,7 +1089,7 @@ def paint_textured_mesh(
             filament_type=cfg.filament_type,
         )
 
-    _emit(
+    emit_progress(
         progress_cb,
         "quantize",
         0.78,
@@ -1098,7 +1117,7 @@ def paint_textured_mesh(
     )
     active_slots = sorted({int(s) for s in np.unique(face_slots).tolist() if s >= 0})
 
-    _emit(
+    emit_progress(
         progress_cb,
         "quantize",
         0.92,
