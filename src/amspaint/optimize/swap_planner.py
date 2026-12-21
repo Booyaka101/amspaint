@@ -1393,7 +1393,8 @@ def optimize_layer_swap_order(
     per-layer filament permutation sequence minimizing total directional flush
     volume (including cross-layer carryover transitions).
     """
-    mat = _validate_flush_matrix(flush_matrix_mm3)
+    mat = _validate_flush_matrix(flush_matrix_mm3).copy()
+    np.fill_diagonal(mat, 0.0)
     active = np.asarray(layer_active, dtype=bool)
     if active.ndim != 2:
         raise ValueError(f"layer_active must be 2D (L, K), got {active.shape}")

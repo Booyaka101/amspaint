@@ -21,7 +21,7 @@ from amspaint.export.bambu_3mf import (
 )
 from amspaint.export.project_io import AmspaintProject, load_amspaint_project, save_amspaint_project
 from amspaint.optimize.swap_planner import compute_rack_flush_volumes
-from amspaint.presets.spools import default_rack, parse_spools_spec
+from amspaint.presets.spools import SpoolRack, SpoolSlot, default_rack, parse_spools_spec
 
 
 def test_paint_color_slot_codes_all_16_slots_and_ordering() -> None:
@@ -252,3 +252,35 @@ def test_3mf_serializes_and_roundtrips_asymmetric_flush_matrix_and_vector(tmp_pa
 
     lenient = read_bambu_3mf(bad_3mf, strict=False)
     assert lenient.flush_volumes_matrix is None
+
+    # Non-zero diagonal in flush_volumes_matrix triggers strict validation failure, lenient skips
+    bad_diag_3mf = tmp_path / "corrupt_flush_diag.3mf"
+    with zipfile.ZipFile(out_3mf, "r") as zin, zipfile.ZipFile(bad_diag_3mf, "w") as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                cfg = json.loads(raw.decode("utf-8"))
+                cfg["flush_volumes_matrix"][0] = "50"
+                raw = json.dumps(cfg).encode("utf-8")
+            zout.writestr(item, raw)
+
+    with pytest.raises(ValueError, match="diagonal entries must be 0"):
+        read_bambu_3mf(bad_diag_3mf, strict=True)
+    assert read_bambu_3mf(bad_diag_3mf, strict=False).flush_volumes_matrix is None
+
+    # 1-slot rack with custom polymer round-trips with (1, 1) matrix and (2,) vector
+    single_rack = SpoolRack(name="Single", slots=[SpoolSlot(0, "White", "#FFFFFF", "PA6-CF")])
+    single_3mf = tmp_path / "single_slot.3mf"
+    export_bambu_3mf(
+        single_3mf,
+        mesh.vertices,
+        mesh.faces,
+        np.zeros(len(mesh.faces), dtype=np.int32),
+        rack=single_rack,
+    )
+    parsed_single = read_bambu_3mf(single_3mf, strict=True)
+    assert parsed_single.flush_volumes_matrix is not None
+    assert parsed_single.flush_volumes_matrix.shape == (1, 1)
+    assert parsed_single.flush_volumes_matrix[0, 0] == 0.0
+    assert parsed_single.flush_volumes_vector is not None
+    assert parsed_single.flush_volumes_vector.shape == (2,)
