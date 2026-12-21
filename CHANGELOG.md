@@ -2,6 +2,14 @@
 
 All notable changes to AMSPaint are documented in this file.
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- **Asymmetric CIELAB Directional Flush Matrix & Exact Held-Karp Per-Layer TSP** (`src/amspaint/optimize/swap_planner.py`, `src/amspaint/optimize/__init__.py`): Added `FlushVolumeConfig`, `FlushMatrixResult`, `compute_flush_volumes_matrix`, and `compute_rack_flush_volumes` computing physically grounded directional purge volumes (`mm^3`) using CIEDE2000 or CIE76 color distance, lightness polarity (dark-to-light transitions require substantially higher purge than light-to-dark), high-chroma carryover into light targets, cross-polymer bonuses (such as PLA to PETG), and per-slot flush multipliers. Added `LayerSwapPlan`, `optimize_layer_swap_order`, `plan_mesh_swap_order`, and `SwapPlanner.plan_swap_order` using exact vectorized Held-Karp dynamic programming (`<= 16` AMS slots) with normalized entry-cost memoization across Z-layer boundaries to globally minimize total asymmetric purge waste.
+- **Bambu / OrcaSlicer `.3mf` Flush Matrix & Vector Serialization** (`src/amspaint/export/bambu_3mf.py`): Serialized `flush_volumes_matrix` (`N*N` row-major) and `flush_volumes_vector` (`2*N` interleaved unload/load) into `Metadata/project_settings.config` inside exported `.3mf` archives, with optional explicit overrides, zero-diagonal enforcement, and strict length and value validation in `read_bambu_3mf`.
+- **Pluggable Native 3D Part-Field Lifters (`PartField` / `P3-SAM`) with SAM 2.1 Fallback** (`src/amspaint/segment/sam_lifter.py`, `src/amspaint/segment/__init__.py`, `src/amspaint/server.py`): Added the runtime-checkable `MeshSegmentationLifter` protocol, `PartFieldConfig`, `PartMaskProposals`, `BasePartFieldLifter`, `PartFieldLifter`, `P3SamLifter`, `create_mesh_lifter`, `cluster_part_field_features` (connectivity-constrained agglomerative contraction and deterministic area-weighted k-means++), and `fuse_part_mask_proposals` (3D face-IoU NMS and area-ordered painting). Extracted shared `_finalize_face_segmentation` post-processing across `Sam2MeshLifter` and native 3D lifters, with graceful optional-dependency probing (`importlib.util.find_spec`) and automatic fallback to `Sam2MeshLifter` when optional 3D part-field packages or weights are absent.
+- **CPU Test Coverage** (`tests/test_swap_optimizer.py`, `tests/test_3mf_roundtrip.py`, `tests/test_sam_lifter.py`): Added 9 deterministic CPU tests covering CIEDE2000/CIE76 purge asymmetry, brute-force Held-Karp global optimality, 16-slot TSP speed, `.3mf` flush matrix/vector round-trip and strict validation, `PartFieldLifter` agglomerative and k-means clustering on multi-part and single-shell meshes, `P3SamLifter` 3D proposal NMS and direct labels, bilateral symmetry pairing, and automatic SAM 2.1 fallback.
+
 ## [1.3.0] - 2026-12-20
 
 ### Added
