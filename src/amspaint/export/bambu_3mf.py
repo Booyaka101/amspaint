@@ -13,6 +13,13 @@ from xml.sax.saxutils import escape as xml_escape
 
 import numpy as np
 
+from amspaint.optimize.swap_planner import (
+    FlushVolumeConfig,
+    _flush_vector_from_matrix,
+    _format_flush_value,
+    _validate_flush_matrix,
+    compute_rack_flush_volumes,
+)
 from amspaint.presets.spools import SpoolRack, SpoolSlot, default_rack, match_closest_preset
 
 # Exact CONST_FILAMENTS table from BambuStudio / OrcaSlicer src/libslic3r/Model.cpp
@@ -185,14 +192,77 @@ class Bambu3MFData:
     has_model_settings: bool
     has_project_settings: bool
     project_settings: dict[str, Any] = field(default_factory=dict)
+    flush_volumes_matrix: np.ndarray | None = None
+    flush_volumes_vector: np.ndarray | None = None
 
     @property
     def painted_face_count(self) -> int:
         return sum(1 for code in self.paint_colors if code)
 
 
-def _build_project_settings(rack: SpoolRack) -> dict[str, Any]:
+def _parse_flush_array(raw: Any, expected_len: int, field_name: str, strict: bool) -> np.ndarray | None:
+    """Parse a Bambu/Orca flush array (strings or numbers) with optional strict size validation."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        if strict:
+            raise ValueError(f"Invalid {field_name}: expected list, got {type(raw).__name__}")
+        return None
+    if len(raw) != expected_len:
+        if strict:
+            raise ValueError(
+                f"{field_name} length mismatch: expected {expected_len}, got {len(raw)}"
+            )
+        return None
+    try:
+        arr = np.array([float(v) for v in raw], dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Invalid numeric entry in {field_name}: {exc}") from exc
+        return None
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        if strict:
+            raise ValueError(f"{field_name} must contain finite non-negative volumes")
+        return None
+    return arr
+
+
+def _build_project_settings(
+    rack: SpoolRack,
+    *,
+    flush_matrix_mm3: np.ndarray | None = None,
+    flush_vector_mm3: np.ndarray | None = None,
+    flush_config: FlushVolumeConfig | None = None,
+) -> dict[str, Any]:
     slots = rack.slots
+    n_slots = len(slots)
+    computed = compute_rack_flush_volumes(rack, config=flush_config)
+
+    if flush_matrix_mm3 is not None:
+        mat = _validate_flush_matrix(flush_matrix_mm3)
+        if mat.shape != (n_slots, n_slots):
+            raise ValueError(
+                f"flush_matrix_mm3 shape {mat.shape} does not match rack slot count ({n_slots}, {n_slots})"
+            )
+        if not np.allclose(np.diag(mat), 0.0):
+            raise ValueError("flush_matrix_mm3 diagonal entries must be 0")
+    else:
+        mat = computed.matrix_mm3
+
+    if flush_vector_mm3 is not None:
+        vec = np.asarray(flush_vector_mm3, dtype=np.float64)
+        if vec.shape != (2 * n_slots,) or not np.all(np.isfinite(vec)) or np.any(vec < 0.0):
+            raise ValueError(
+                f"flush_vector_mm3 must be finite non-negative of shape ({2 * n_slots},), got {vec.shape}"
+            )
+    elif flush_matrix_mm3 is not None:
+        vec = _flush_vector_from_matrix(
+            mat,
+            default_vector_mm3=(flush_config.default_vector_mm3 if flush_config else 140.0),
+        )
+    else:
+        vec = computed.vector_mm3
+
     return {
         "from": "project",
         "name": "project_settings",
@@ -208,6 +278,8 @@ def _build_project_settings(rack: SpoolRack) -> dict[str, Any]:
         "nozzle_temperature": [str(s.nozzle_temp_c) for s in slots],
         "hot_plate_temp": [str(s.bed_temp_c) for s in slots],
         "flush_multiplier": str(round(max(s.flush_multiplier for s in slots), 2)),
+        "flush_volumes_matrix": [_format_flush_value(v) for v in mat.ravel().tolist()],
+        "flush_volumes_vector": [_format_flush_value(v) for v in vec.tolist()],
     }
 
 
@@ -356,6 +428,9 @@ def export_bambu_3mf(
     model_name: str = "amspaint_model",
     default_extruder: int | None = None,
     omit_default_extruder_paint: bool = True,
+    flush_matrix_mm3: np.ndarray | None = None,
+    flush_vector_mm3: np.ndarray | None = None,
+    flush_config: FlushVolumeConfig | None = None,
 ) -> Path:
     """Write a native Bambu Studio & OrcaSlicer ``.3mf`` OPC archive.
 
@@ -432,7 +507,15 @@ def export_bambu_3mf(
         default_extruder=default_extruder,
         slot_count=len(rack.slots),
     )
-    project_settings_json = json.dumps(_build_project_settings(rack), indent=4)
+    project_settings_json = json.dumps(
+        _build_project_settings(
+            rack,
+            flush_matrix_mm3=flush_matrix_mm3,
+            flush_vector_mm3=flush_vector_mm3,
+            flush_config=flush_config,
+        ),
+        indent=4,
+    )
 
     with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
@@ -642,6 +725,24 @@ def read_bambu_3mf(path: str | Path, strict: bool = True) -> Bambu3MFData:
         else:
             rack = default_rack(max(4, n_slots), name=model_name)
 
+        parsed_flush_mat_flat = _parse_flush_array(
+            project_settings.get("flush_volumes_matrix"),
+            n_slots * n_slots,
+            "flush_volumes_matrix",
+            strict=strict,
+        )
+        parsed_flush_mat = (
+            parsed_flush_mat_flat.reshape(n_slots, n_slots)
+            if parsed_flush_mat_flat is not None
+            else None
+        )
+        parsed_flush_vec = _parse_flush_array(
+            project_settings.get("flush_volumes_vector"),
+            2 * n_slots,
+            "flush_volumes_vector",
+            strict=strict,
+        )
+
         return Bambu3MFData(
             vertices=vertices,
             faces=faces,
@@ -655,4 +756,6 @@ def read_bambu_3mf(path: str | Path, strict: bool = True) -> Bambu3MFData:
             has_model_settings=has_model_settings,
             has_project_settings=has_project_settings,
             project_settings=project_settings,
+            flush_volumes_matrix=parsed_flush_mat,
+            flush_volumes_vector=parsed_flush_vec,
         )

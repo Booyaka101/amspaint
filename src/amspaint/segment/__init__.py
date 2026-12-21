@@ -23,12 +23,22 @@ from amspaint.segment.texture_painter import (
 
 if TYPE_CHECKING:
     from amspaint.segment.sam_lifter import (
+        BasePartFieldLifter,
+        LifterBackend,
+        MeshSegmentationLifter,
+        P3SamLifter,
+        PartFieldConfig,
+        PartFieldLifter,
+        PartMaskProposals,
         RegionInfo,
         Sam2MeshLifter,
         SamLifterConfig,
         SegmentationResult,
         clean_and_consolidate_regions,
+        cluster_part_field_features,
+        create_mesh_lifter,
         detect_bilateral_symmetry,
+        fuse_part_mask_proposals,
         segment_mesh_multiview,
     )
     from amspaint.segment.siglip_matcher import (
@@ -46,12 +56,22 @@ if TYPE_CHECKING:
     )
 
 _LAZY_SAM = {
+    "BasePartFieldLifter",
+    "LifterBackend",
+    "MeshSegmentationLifter",
+    "P3SamLifter",
+    "PartFieldConfig",
+    "PartFieldLifter",
+    "PartMaskProposals",
     "RegionInfo",
     "Sam2MeshLifter",
     "SamLifterConfig",
     "SegmentationResult",
     "clean_and_consolidate_regions",
+    "cluster_part_field_features",
+    "create_mesh_lifter",
     "detect_bilateral_symmetry",
+    "fuse_part_mask_proposals",
     "segment_mesh_multiview",
 }
 _LAZY_SIGLIP = {
@@ -87,8 +107,15 @@ def __getattr__(name: str) -> Any:
 
 __all__ = [
     "DEFAULT_VLM_MODEL_ID",
+    "BasePartFieldLifter",
+    "LifterBackend",
     "MatchConfig",
     "MatchResult",
+    "MeshSegmentationLifter",
+    "P3SamLifter",
+    "PartFieldConfig",
+    "PartFieldLifter",
+    "PartMaskProposals",
     "QwenVLPainter",
     "RegionInfo",
     "Sam2MeshLifter",
@@ -105,7 +132,10 @@ __all__ = [
     "auto_pick_spools_for_bundle",
     "ciede2000",
     "clean_and_consolidate_regions",
+    "cluster_part_field_features",
+    "create_mesh_lifter",
     "detect_bilateral_symmetry",
+    "fuse_part_mask_proposals",
     "is_qwen_vl_available",
     "linear_rgb_to_xyz",
     "match_regions_to_spools",

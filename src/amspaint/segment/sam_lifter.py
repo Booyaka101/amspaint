@@ -1,10 +1,15 @@
-"""SAM 2.1 multi-view segmentation and SAMesh-style 2D-to-3D graph lifting."""
+"""SAM 2.1 multi-view segmentation, native 3D part-field lifters, and graph lifting."""
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import os
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import igraph as ig
 import numpy as np
@@ -69,7 +74,7 @@ class RegionInfo:
 
 @dataclass(slots=True)
 class SegmentationResult:
-    """Output of SAM 2.1 multi-view 3D lifting on a proxy mesh."""
+    """Output of 3D mesh segmentation lifting (SAM 2.1, PartField, or P3-SAM)."""
 
     face_regions: np.ndarray  # (F,) int32, contiguous 0..R-1
     num_regions: int
@@ -77,6 +82,80 @@ class SegmentationResult:
     view_label_maps: list[np.ndarray]  # per-view (H, W) int32 merged 2D masks
     symmetric_pairs: list[tuple[int, int]] = field(default_factory=list)
     symmetry_score: float = 0.0
+    backend_used: str = "sam2"
+
+
+LifterBackend = Literal["auto", "sam2", "partfield", "p3sam"]
+FaceFeatureExtractor = Callable[[trimesh.Trimesh], np.ndarray]
+
+
+@dataclass(frozen=True, slots=True)
+class PartFieldConfig:
+    """Configuration for native 3D part-field lifters (PartField / P3-SAM)."""
+
+    checkpoint_path: str | Path | None = None
+    device: str | None = None
+    clustering: Literal["agglomerative", "kmeans"] = "agglomerative"
+    num_clusters: int | None = None
+    feature_merge_cosine: float = 0.65
+    geometry_crease_weight: float = 0.0
+    proposal_score_thresh: float = 0.35
+    proposal_nms_iou_thresh: float = 0.70
+    min_proposal_faces: int = 1
+    fallback_to_sam2: bool = True
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        if self.clustering not in ("agglomerative", "kmeans"):
+            raise ValueError(
+                f"clustering must be 'agglomerative' or 'kmeans', got {self.clustering!r}"
+            )
+        if self.num_clusters is not None and self.num_clusters < 1:
+            raise ValueError(f"num_clusters must be >= 1, got {self.num_clusters}")
+        if not -1.0 <= self.feature_merge_cosine <= 1.0:
+            raise ValueError("feature_merge_cosine must be in [-1, 1]")
+        if not 0.0 <= self.geometry_crease_weight <= 1.0:
+            raise ValueError("geometry_crease_weight must be in [0, 1]")
+        if self.min_proposal_faces < 1:
+            raise ValueError("min_proposal_faces must be >= 1")
+
+
+@dataclass(frozen=True, slots=True)
+class PartMaskProposals:
+    """Native 3D per-face part mask proposals (for example from P3-SAM)."""
+
+    masks: np.ndarray  # (M, F) bool or float mask scores
+    scores: np.ndarray  # (M,) float confidence / predicted IoU scores
+
+
+PartProposalExtractor = Callable[[trimesh.Trimesh], PartMaskProposals | np.ndarray]
+
+
+@runtime_checkable
+class MeshSegmentationLifter(Protocol):
+    """Pluggable protocol implemented by SAM 2.1 and native 3D part-field lifters."""
+
+    backend_name: str
+
+    def is_available(self) -> bool:
+        """Return True when runtime packages/weights or custom extractors are ready."""
+        ...
+
+    def segment_mesh(
+        self,
+        mesh: trimesh.Trimesh,
+        views: list[RenderedView] | None = None,
+        *,
+        config: SamLifterConfig | None = None,
+        norm_scale: float = 1.0,
+        progress_cb: ProgressCallback | None = None,
+    ) -> SegmentationResult:
+        """Segment ``mesh`` into contiguous 3D part regions."""
+        ...
+
+    def unload(self) -> None:
+        """Release model weights and accelerator memory."""
+        ...
 
 
 def _sample_foreground_points(
@@ -774,9 +853,70 @@ def _alpha_expansion_igraph(
     return out
 
 
+def _finalize_face_segmentation(
+    mesh: trimesh.Trimesh,
+    views: list[RenderedView],
+    raw_face_labels: np.ndarray,
+    config: SamLifterConfig,
+    *,
+    norm_scale: float = 1.0,
+    view_label_maps: list[np.ndarray] | None = None,
+    progress_cb: ProgressCallback | None = None,
+    stage_prefix: str = "sam2",
+    backend_used: str = "sam2",
+) -> SegmentationResult:
+    """Run shared symmetry detection, smoothing, consolidation, and region metadata extraction."""
+    num_faces = len(mesh.faces)
+    mirror_idx: np.ndarray | None = None
+    sym_score = 0.0
+    if config.auto_symmetry:
+        _emit(
+            progress_cb,
+            f"{stage_prefix}_smooth",
+            0.86,
+            "Detecting bilateral symmetry and anatomical seams...",
+        )
+        mirror_idx, sym_score = detect_bilateral_symmetry(mesh)
+    else:
+        _emit(
+            progress_cb,
+            f"{stage_prefix}_smooth",
+            0.86,
+            "Refining 3D components and snapping boundaries...",
+        )
+
+    face_regions = _refine_and_smooth_regions(
+        mesh, raw_face_labels, config, mirror_idx=mirror_idx
+    )
+    num_regions = int(face_regions.max()) + 1 if len(face_regions) > 0 else 0
+    sym_pairs = _find_symmetric_pairs(face_regions, num_regions, mirror_idx)
+
+    regions = compute_region_metadata(
+        mesh, views, face_regions, num_regions, norm_scale=norm_scale
+    )
+    _emit(
+        progress_cb,
+        f"{stage_prefix}_done",
+        1.0,
+        f"Segmented {num_regions} 3D parts across {num_faces:,} faces"
+        + (f" ({len(sym_pairs)} symmetric pairs)." if sym_pairs else "."),
+    )
+
+    return SegmentationResult(
+        face_regions=face_regions,
+        num_regions=num_regions,
+        regions=regions,
+        view_label_maps=view_label_maps if view_label_maps is not None else [],
+        symmetric_pairs=sym_pairs,
+        symmetry_score=round(sym_score, 4),
+        backend_used=backend_used,
+    )
+
+
 class Sam2MeshLifter(BaseVisionModel):
     """Reusable GPU SAM 2.1 model wrapper for multi-view 3D mesh segmentation."""
 
+    backend_name: str = "sam2"
     _model_cls = Sam2Model
     _processor_cls = Sam2Processor
     _cuda_dtype = torch.bfloat16
@@ -788,6 +928,23 @@ class Sam2MeshLifter(BaseVisionModel):
         device: str | None = None,
     ) -> None:
         super().__init__(model_id, device=device)
+
+    def is_available(self) -> bool:
+        """Return True because ``Sam2Model`` and ``Sam2Processor`` are bundled dependencies."""
+        return True
+
+    def segment_mesh(
+        self,
+        mesh: trimesh.Trimesh,
+        views: list[RenderedView] | None = None,
+        *,
+        config: SamLifterConfig | None = None,
+        norm_scale: float = 1.0,
+        progress_cb: ProgressCallback | None = None,
+    ) -> SegmentationResult:
+        if not views:
+            raise ValueError("Sam2MeshLifter requires at least one rendered view.")
+        return self.segment_mesh_views(mesh, views, config=config, norm_scale=norm_scale, progress_cb=progress_cb)
 
     @torch.no_grad()
     def _segment_image(
@@ -927,38 +1084,16 @@ class Sam2MeshLifter(BaseVisionModel):
         _emit(progress_cb, "sam2_lift", 0.78, "Lifting 2D masks via cross-view Leiden clustering...")
         raw_face_labels = _lift_labels_from_views(views, view_label_maps, num_faces, cfg)
 
-        mirror_idx: np.ndarray | None = None
-        sym_score = 0.0
-        if cfg.auto_symmetry:
-            _emit(progress_cb, "sam2_smooth", 0.86, "Detecting bilateral symmetry and anatomical seams...")
-            mirror_idx, sym_score = detect_bilateral_symmetry(mesh)
-        else:
-            _emit(progress_cb, "sam2_smooth", 0.86, "Refining 3D components and snapping boundaries...")
-
-        face_regions = _refine_and_smooth_regions(
-            mesh, raw_face_labels, cfg, mirror_idx=mirror_idx
-        )
-        num_regions = int(face_regions.max()) + 1 if len(face_regions) > 0 else 0
-        sym_pairs = _find_symmetric_pairs(face_regions, num_regions, mirror_idx)
-
-        regions = compute_region_metadata(
-            mesh, views, face_regions, num_regions, norm_scale=norm_scale
-        )
-        _emit(
-            progress_cb,
-            "sam2_done",
-            1.0,
-            f"Segmented {num_regions} 3D parts across {num_faces:,} faces"
-            + (f" ({len(sym_pairs)} symmetric pairs)." if sym_pairs else "."),
-        )
-
-        return SegmentationResult(
-            face_regions=face_regions,
-            num_regions=num_regions,
-            regions=regions,
+        return _finalize_face_segmentation(
+            mesh,
+            views,
+            raw_face_labels,
+            cfg,
+            norm_scale=norm_scale,
             view_label_maps=view_label_maps,
-            symmetric_pairs=sym_pairs,
-            symmetry_score=round(sym_score, 4),
+            progress_cb=progress_cb,
+            stage_prefix="sam2",
+            backend_used=self.backend_name,
         )
 
 
@@ -1013,22 +1148,547 @@ def compute_region_metadata(
     return regions
 
 
+def _kmeans_part_features(
+    norm_features: np.ndarray,
+    face_areas: np.ndarray,
+    num_clusters: int,
+    seed: int = 0,
+    max_iter: int = 30,
+) -> np.ndarray:
+    """Deterministic area-weighted k-means++ over L2-normalized per-face 3D part features."""
+    n_faces = norm_features.shape[0]
+    k = max(1, min(int(num_clusters), n_faces))
+    if k == 1:
+        return np.ones(n_faces, dtype=np.int32)
+
+    weights = np.maximum(face_areas, 1e-12)
+    rng = np.random.default_rng(seed)
+
+    # Deterministic k-means++ seeding biased by face area.
+    centers = np.empty((k, norm_features.shape[1]), dtype=np.float64)
+    first_idx = int(np.argmax(weights))
+    centers[0] = norm_features[first_idx]
+    min_d2 = np.sum((norm_features - centers[0]) ** 2, axis=1)
+
+    for c_idx in range(1, k):
+        probs = min_d2 * weights
+        total_p = float(probs.sum())
+        if total_p <= 1e-15:
+            next_idx = int(rng.integers(0, n_faces))
+        else:
+            next_idx = int(np.argmax(probs))
+        centers[c_idx] = norm_features[next_idx]
+        d2 = np.sum((norm_features - centers[c_idx]) ** 2, axis=1)
+        min_d2 = np.minimum(min_d2, d2)
+
+    labels = np.zeros(n_faces, dtype=np.int32)
+    for _ in range(max_iter):
+        sims = norm_features @ centers.T
+        new_labels = np.argmax(sims, axis=1).astype(np.int32)
+        if np.array_equal(new_labels, labels):
+            break
+        labels = new_labels
+        for c_idx in range(k):
+            mask = labels == c_idx
+            if not np.any(mask):
+                continue
+            w_sub = weights[mask][:, None]
+            mean_vec = (norm_features[mask] * w_sub).sum(axis=0)
+            norm_val = float(np.linalg.norm(mean_vec))
+            if norm_val > 1e-12:
+                centers[c_idx] = mean_vec / norm_val
+
+    return labels + 1
+
+
+def cluster_part_field_features(
+    mesh: trimesh.Trimesh,
+    face_features: np.ndarray,
+    *,
+    config: PartFieldConfig | None = None,
+) -> np.ndarray:
+    """Cluster per-face 3D part-field embeddings into 1-based raw face labels.
+
+    Uses connectivity-constrained feature contraction and agglomerative merging
+    over ``mesh.face_adjacency`` by default (matching PartField), or deterministic
+    area-weighted k-means++ when ``clustering='kmeans'``.
+    """
+    cfg = config or PartFieldConfig()
+    num_faces = len(mesh.faces)
+    feats = np.asarray(face_features, dtype=np.float64)
+    if feats.ndim != 2 or feats.shape[0] != num_faces or feats.shape[1] < 1:
+        raise ValueError(
+            f"face_features must have shape ({num_faces}, D>=1), got {feats.shape}"
+        )
+    if not np.all(np.isfinite(feats)):
+        raise ValueError("face_features must contain only finite values")
+
+    norms = np.linalg.norm(feats, axis=1, keepdims=True)
+    norm_feats = np.divide(feats, np.maximum(norms, 1e-12))
+    face_areas = np.maximum(np.asarray(mesh.area_faces, dtype=np.float64), 1e-12)
+
+    if cfg.clustering == "kmeans":
+        k = cfg.num_clusters if cfg.num_clusters is not None else min(8, max(1, num_faces))
+        return _kmeans_part_features(
+            norm_feats,
+            face_areas,
+            num_clusters=k,
+            seed=cfg.seed,
+        )
+
+    adj = np.asarray(mesh.face_adjacency, dtype=np.int64)
+    if len(adj) == 0:
+        return np.arange(1, num_faces + 1, dtype=np.int32)
+
+    cos_sim = np.clip(np.sum(norm_feats[adj[:, 0]] * norm_feats[adj[:, 1]], axis=1), -1.0, 1.0)
+    if cfg.geometry_crease_weight > 0.0:
+        angles = np.asarray(mesh.face_adjacency_angles, dtype=np.float64)
+        crease_pen = cfg.geometry_crease_weight * np.clip(angles / np.pi, 0.0, 1.0)
+        edge_sim = cos_sim - crease_pen
+    else:
+        edge_sim = cos_sim
+
+    # Stage 1: Contract strong same-part adjacency edges into super-nodes.
+    strong = edge_sim >= cfg.feature_merge_cosine
+    g_strong = ig.Graph(n=num_faces, edges=adj[strong].tolist(), directed=False)
+    comps = g_strong.connected_components()
+    n_comp = len(comps)
+    comp_ids = np.empty(num_faces, dtype=np.int32)
+    comp_sums = np.zeros((n_comp, norm_feats.shape[1]), dtype=np.float64)
+    comp_areas = np.zeros(n_comp, dtype=np.float64)
+    for cid, members in enumerate(comps):
+        comp_ids[members] = cid
+        w = face_areas[members]
+        comp_areas[cid] = float(w.sum())
+        comp_sums[cid] = (norm_feats[members] * w[:, None]).sum(axis=0)
+
+    # Build super-node adjacency for cross-component boundary merges.
+    comp_adj: list[set[int]] = [set() for _ in range(n_comp)]
+    cross = ~strong
+    if np.any(cross):
+        cu = comp_ids[adj[cross, 0]]
+        cv = comp_ids[adj[cross, 1]]
+        diff_c = cu != cv
+        for u_c, v_c in zip(cu[diff_c].tolist(), cv[diff_c].tolist()):
+            comp_adj[u_c].add(v_c)
+            comp_adj[v_c].add(u_c)
+
+    # Stage 2: Greedy agglomerative merge of super-nodes above threshold (or down to num_clusters).
+    parent = list(range(n_comp))
+    alive = [True] * n_comp
+    alive_count = n_comp
+    target_k = cfg.num_clusters
+
+    def _find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def _unit_vec(cid: int) -> np.ndarray:
+        v = comp_sums[cid]
+        nv = float(np.linalg.norm(v))
+        return v / nv if nv > 1e-12 else v
+
+    unit_cache = [_unit_vec(c) for c in range(n_comp)]
+
+    while alive_count > 1:
+        best_sim = -2.0
+        best_pair: tuple[int, int] | None = None
+        for a in range(n_comp):
+            if not alive[a]:
+                continue
+            va = unit_cache[a]
+            for b in comp_adj[a]:
+                if b <= a or not alive[b]:
+                    continue
+                sim = float(np.dot(va, unit_cache[b]))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_pair = (a, b)
+
+        need_forced_merge = target_k is not None and alive_count > target_k
+        if best_pair is None or (not need_forced_merge and best_sim < cfg.feature_merge_cosine):
+            if not need_forced_merge:
+                break
+            # Disconnected shells still exceed target_k: merge globally closest alive pair.
+            alive_ids = [c for c in range(n_comp) if alive[c]]
+            best_sim = -2.0
+            best_pair = None
+            for idx_i, a in enumerate(alive_ids):
+                va = unit_cache[a]
+                for b in alive_ids[idx_i + 1 :]:
+                    sim = float(np.dot(va, unit_cache[b]))
+                    if sim > best_sim:
+                        best_sim = sim
+                        best_pair = (a, b)
+            if best_pair is None:
+                break
+
+        a, b = best_pair
+        if comp_areas[b] > comp_areas[a]:
+            a, b = b, a
+        parent[b] = a
+        alive[b] = False
+        alive_count -= 1
+        comp_areas[a] += comp_areas[b]
+        comp_sums[a] += comp_sums[b]
+        unit_cache[a] = _unit_vec(a)
+        comp_adj[a].discard(b)
+        for nb in list(comp_adj[b]):
+            comp_adj[nb].discard(b)
+            if nb != a and alive[nb]:
+                comp_adj[a].add(nb)
+                comp_adj[nb].add(a)
+        comp_adj[b].clear()
+
+    root_to_label: dict[int, int] = {}
+    lut = np.empty(n_comp, dtype=np.int32)
+    for cid in range(n_comp):
+        root = _find(cid)
+        lbl = root_to_label.get(root)
+        if lbl is None:
+            lbl = len(root_to_label) + 1
+            root_to_label[root] = lbl
+        lut[cid] = lbl
+    return lut[comp_ids]
+
+
+def fuse_part_mask_proposals(
+    mesh: trimesh.Trimesh,
+    proposals: PartMaskProposals,
+    *,
+    config: PartFieldConfig | None = None,
+) -> np.ndarray:
+    """Fuse 3D per-face part mask proposals via face-IoU NMS and area-ordered painting."""
+    cfg = config or PartFieldConfig()
+    num_faces = len(mesh.faces)
+    masks_arr = np.asarray(proposals.masks)
+    scores_arr = np.asarray(proposals.scores, dtype=np.float64)
+
+    if masks_arr.ndim != 2 or masks_arr.shape[1] != num_faces:
+        raise ValueError(
+            f"proposals.masks must have shape (M, {num_faces}), got {masks_arr.shape}"
+        )
+    if scores_arr.shape != (masks_arr.shape[0],):
+        raise ValueError(
+            f"proposals.scores must have shape ({masks_arr.shape[0]},), got {scores_arr.shape}"
+        )
+    if masks_arr.shape[0] == 0:
+        return np.zeros(num_faces, dtype=np.int32)
+
+    bool_masks = masks_arr if masks_arr.dtype == np.bool_ else (masks_arr > 0.5)
+    face_counts = bool_masks.sum(axis=1)
+    valid = (scores_arr >= cfg.proposal_score_thresh) & (face_counts >= cfg.min_proposal_faces)
+    if not np.any(valid):
+        return np.zeros(num_faces, dtype=np.int32)
+
+    v_masks = bool_masks[valid]
+    v_scores = scores_arr[valid]
+    order = np.argsort(-v_scores, kind="mergesort")
+    v_masks = v_masks[order]
+
+    # Greedy 3D face-IoU NMS deduplication in descending score order.
+    kept: list[np.ndarray] = []
+    areas_u = v_masks.sum(axis=1).astype(np.float64)
+    suppressed = np.zeros(v_masks.shape[0], dtype=bool)
+    for i in range(v_masks.shape[0]):
+        if suppressed[i]:
+            continue
+        m_i = v_masks[i]
+        kept.append(m_i)
+        if i + 1 >= v_masks.shape[0]:
+            break
+        inter = np.sum(v_masks[i + 1 :] & m_i[None, :], axis=1, dtype=np.float64)
+        union = areas_u[i + 1 :] + areas_u[i] - inter
+        ious = inter / np.maximum(union, 1.0)
+        suppressed[i + 1 :] |= ious > cfg.proposal_nms_iou_thresh
+
+    face_areas = np.asarray(mesh.area_faces, dtype=np.float64)
+    kept.sort(key=lambda m: float(face_areas[m].sum()), reverse=True)
+
+    raw_labels = np.zeros(num_faces, dtype=np.int32)
+    for lbl_id, mask in enumerate(kept, start=1):
+        raw_labels[mask] = lbl_id
+    return raw_labels
+
+
+class BasePartFieldLifter:
+    """Shared base adapter for native 3D part-field lifters with automatic SAM 2.1 fallback."""
+
+    backend_name: str = "partfield"
+    _package_name: str = "partfield"
+    _env_checkpoint_var: str = "AMSPAINT_PARTFIELD_CKPT"
+
+    def __init__(
+        self,
+        *,
+        partfield_config: PartFieldConfig | None = None,
+        feature_extractor: FaceFeatureExtractor | None = None,
+        fallback_lifter: MeshSegmentationLifter | None = None,
+    ) -> None:
+        self.partfield_config = partfield_config or PartFieldConfig()
+        self._feature_extractor = feature_extractor
+        self._fallback_lifter = fallback_lifter
+        self._native_model: Any = None
+
+    def resolved_checkpoint(self) -> Path | None:
+        """Return configured checkpoint path from config or environment variable, if any."""
+        raw = self.partfield_config.checkpoint_path or os.environ.get(self._env_checkpoint_var)
+        return Path(raw) if raw else None
+
+    def is_package_installed(self) -> bool:
+        """Probe optional third-party 3D part-field runtime package without importing it."""
+        return importlib.util.find_spec(self._package_name) is not None
+
+    def _has_custom_extractor(self) -> bool:
+        return self._feature_extractor is not None
+
+    def is_available(self) -> bool:
+        """Return True when a custom extractor or both optional package and checkpoint are present."""
+        if self._has_custom_extractor():
+            return True
+        if not self.is_package_installed():
+            return False
+        ckpt = self.resolved_checkpoint()
+        return ckpt is not None and ckpt.exists()
+
+    def _get_fallback_lifter(self, config: SamLifterConfig) -> MeshSegmentationLifter:
+        if self._fallback_lifter is None:
+            self._fallback_lifter = Sam2MeshLifter(
+                model_id=config.model_id,
+                device=config.device,
+            )
+        return self._fallback_lifter
+
+    def _load_native_runtime(self) -> Any:
+        """Load optional native package lazily; raises RuntimeError if unavailable."""
+        if self._native_model is None:
+            if not self.is_package_installed():
+                raise RuntimeError(
+                    f"Optional package {self._package_name!r} is not installed."
+                )
+            ckpt = self.resolved_checkpoint()
+            if ckpt is None or not ckpt.exists():
+                raise RuntimeError(
+                    f"Checkpoint for {self.backend_name} not found. Set checkpoint_path or "
+                    f"{self._env_checkpoint_var}."
+                )
+            mod = importlib.import_module(self._package_name)
+            loader = getattr(mod, "load_model", None)
+            if loader is None:
+                raise RuntimeError(
+                    f"Package {self._package_name!r} does not expose a load_model(checkpoint, device) adapter."
+                )
+            device = self.partfield_config.device or ("cuda" if torch.cuda.is_available() else "cpu")
+            self._native_model = loader(str(ckpt), device=device)
+        return self._native_model
+
+    def _extract_raw_labels(self, mesh: trimesh.Trimesh) -> np.ndarray:
+        if self._feature_extractor is not None:
+            feats = self._feature_extractor(mesh)
+        else:
+            model = self._load_native_runtime()
+            feats = model.extract_face_features(mesh)
+        return cluster_part_field_features(mesh, feats, config=self.partfield_config)
+
+    def segment_mesh(
+        self,
+        mesh: trimesh.Trimesh,
+        views: list[RenderedView] | None = None,
+        *,
+        config: SamLifterConfig | None = None,
+        norm_scale: float = 1.0,
+        progress_cb: ProgressCallback | None = None,
+    ) -> SegmentationResult:
+        """Lift 3D part clusters natively, or fall back automatically to SAM 2.1 when unavailable."""
+        cfg = config or SamLifterConfig()
+        if len(mesh.faces) == 0:
+            raise ValueError("Cannot segment an empty mesh.")
+
+        if not self.is_available():
+            if not self.partfield_config.fallback_to_sam2:
+                raise RuntimeError(
+                    f"{self.backend_name} lifter unavailable (requires optional package "
+                    f"{self._package_name!r} and weights via {self._env_checkpoint_var}, or an "
+                    "injected extractor) and fallback_to_sam2 is disabled."
+                )
+            _emit(
+                progress_cb,
+                f"{self.backend_name}_fallback",
+                0.05,
+                f"{self.backend_name} weights/package absent; falling back to SAM 2.1 lifter...",
+            )
+            fallback = self._get_fallback_lifter(cfg)
+            return fallback.segment_mesh(
+                mesh,
+                views,
+                config=cfg,
+                norm_scale=norm_scale,
+                progress_cb=progress_cb,
+            )
+
+        _emit(
+            progress_cb,
+            f"{self.backend_name}_extract",
+            0.25,
+            f"Extracting native 3D part features with {self.backend_name}...",
+        )
+        raw_labels = self._extract_raw_labels(mesh)
+        return _finalize_face_segmentation(
+            mesh,
+            views or [],
+            raw_labels,
+            cfg,
+            norm_scale=norm_scale,
+            view_label_maps=[],
+            progress_cb=progress_cb,
+            stage_prefix=self.backend_name,
+            backend_used=self.backend_name,
+        )
+
+    def unload(self) -> None:
+        """Release native 3D lifter weights and any initialized fallback lifter."""
+        self._native_model = None
+        if self._fallback_lifter is not None:
+            self._fallback_lifter.unload()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+class PartFieldLifter(BasePartFieldLifter):
+    """Native 3D continuous part-field lifter adapter (PartField) with SAM 2.1 fallback."""
+
+    backend_name: str = "partfield"
+    _package_name: str = "partfield"
+    _env_checkpoint_var: str = "AMSPAINT_PARTFIELD_CKPT"
+
+
+class P3SamLifter(BasePartFieldLifter):
+    """Native 3D point-promptable part lifter adapter (P3-SAM) with SAM 2.1 fallback.
+
+    Accepts either per-face 3D part mask proposals (``PartMaskProposals``),
+    direct per-face 1D label arrays, or continuous per-face feature embeddings.
+    """
+
+    backend_name: str = "p3sam"
+    _package_name: str = "p3sam"
+    _env_checkpoint_var: str = "AMSPAINT_P3SAM_CKPT"
+
+    def __init__(
+        self,
+        *,
+        proposal_extractor: PartProposalExtractor | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(**kwargs)
+        self._proposal_extractor = proposal_extractor
+
+    def _has_custom_extractor(self) -> bool:
+        return self._proposal_extractor is not None or self._feature_extractor is not None
+
+    def _extract_raw_labels(self, mesh: trimesh.Trimesh) -> np.ndarray:
+        if self._proposal_extractor is not None:
+            output = self._proposal_extractor(mesh)
+        elif self._feature_extractor is not None:
+            output = self._feature_extractor(mesh)
+        else:
+            model = self._load_native_runtime()
+            if hasattr(model, "predict_part_proposals"):
+                output = model.predict_part_proposals(mesh)
+            else:
+                output = model.extract_face_features(mesh)
+
+        if isinstance(output, PartMaskProposals):
+            return fuse_part_mask_proposals(mesh, output, config=self.partfield_config)
+
+        arr = np.asarray(output)
+        if arr.ndim == 1:
+            if arr.shape[0] != len(mesh.faces):
+                raise ValueError(
+                    f"1D part label array must have length {len(mesh.faces)}, got {arr.shape[0]}"
+                )
+            labels = arr.astype(np.int32, copy=True)
+            if labels.size > 0 and int(labels.min()) <= 0:
+                labels = np.where(labels >= 0, labels + 1, 0).astype(np.int32)
+            return labels
+        return cluster_part_field_features(mesh, arr, config=self.partfield_config)
+
+
+def create_mesh_lifter(
+    backend: LifterBackend = "auto",
+    *,
+    sam_config: SamLifterConfig | None = None,
+    partfield_config: PartFieldConfig | None = None,
+    feature_extractor: FaceFeatureExtractor | None = None,
+    proposal_extractor: PartProposalExtractor | None = None,
+    fallback_lifter: MeshSegmentationLifter | None = None,
+) -> MeshSegmentationLifter:
+    """Instantiate a pluggable 3D segmentation lifter (``auto``, ``partfield``, ``p3sam``, ``sam2``)."""
+    mode = backend.strip().lower()
+    if mode not in ("auto", "sam2", "partfield", "p3sam"):
+        raise ValueError(
+            f"Invalid lifter backend {backend!r}; expected one of: auto, sam2, partfield, p3sam"
+        )
+    sam_cfg = sam_config or SamLifterConfig()
+
+    if mode == "partfield":
+        return PartFieldLifter(
+            partfield_config=partfield_config,
+            feature_extractor=feature_extractor,
+            fallback_lifter=fallback_lifter,
+        )
+    if mode == "p3sam":
+        return P3SamLifter(
+            partfield_config=partfield_config,
+            feature_extractor=feature_extractor,
+            proposal_extractor=proposal_extractor,
+            fallback_lifter=fallback_lifter,
+        )
+    if mode == "sam2":
+        return Sam2MeshLifter(model_id=sam_cfg.model_id, device=sam_cfg.device)
+
+    # auto: prefer native 3D part-field lifter when available, else SAM 2.1.
+    pf = PartFieldLifter(
+        partfield_config=partfield_config,
+        feature_extractor=feature_extractor,
+        fallback_lifter=fallback_lifter,
+    )
+    if pf.is_available():
+        return pf
+    p3 = P3SamLifter(
+        partfield_config=partfield_config,
+        feature_extractor=feature_extractor,
+        proposal_extractor=proposal_extractor,
+        fallback_lifter=fallback_lifter,
+    )
+    if p3.is_available():
+        return p3
+    return fallback_lifter or Sam2MeshLifter(model_id=sam_cfg.model_id, device=sam_cfg.device)
+
+
 def segment_mesh_multiview(
     mesh: trimesh.Trimesh,
-    views: list[RenderedView],
+    views: list[RenderedView] | None,
     *,
     config: SamLifterConfig | None = None,
     norm_scale: float = 1.0,
     progress_cb: ProgressCallback | None = None,
+    lifter: MeshSegmentationLifter | None = None,
+    lifter_backend: LifterBackend = "sam2",
+    partfield_config: PartFieldConfig | None = None,
 ) -> SegmentationResult:
-    """Convenience one-shot wrapper for SAM 2.1 multi-view 3D mesh segmentation."""
-    lifter = Sam2MeshLifter(
-        model_id=(config.model_id if config else DEFAULT_SAM2_MODEL_ID),
-        device=(config.device if config else None),
+    """Convenience one-shot wrapper for 3D mesh segmentation via SAM 2.1 or native 3D lifters."""
+    active_lifter = lifter or create_mesh_lifter(
+        lifter_backend,
+        sam_config=config,
+        partfield_config=partfield_config,
     )
+    owns_lifter = lifter is None
     try:
-        return lifter.segment_mesh_views(
+        return active_lifter.segment_mesh(
             mesh, views, config=config, norm_scale=norm_scale, progress_cb=progress_cb
         )
     finally:
-        lifter.unload()
+        if owns_lifter:
+            active_lifter.unload()

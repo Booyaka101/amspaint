@@ -544,12 +544,13 @@ def execute_paint_pipeline(
     slider: float = 0.15,
     flush_grams_per_swap: float = 0.45,
     matcher_backend: Literal["auto", "qwen_vl", "siglip"] = "auto",
+    lifter_backend: Literal["auto", "sam2", "partfield", "p3sam"] = "auto",
     style_prompt: str = "",
     auto_symmetry: bool = True,
     existing_segmentation: SegmentationResult | None = None,
     progress_cb: ProgressCallback | None = None,
 ) -> PaintPipelineResult:
-    """Run ModernGL -> SAM 2.1 3D lifting -> Qwen3-VL / SigLIP matching -> Swap optimization."""
+    """Run 3D segmentation lifting (PartField/P3-SAM/SAM 2.1) -> Qwen3-VL / SigLIP -> Swap optimization."""
     from amspaint.render.moderngl_views import RenderConfig, render_multiview
     from amspaint.segment.vlm_painter import (
         QwenVLPainter,
@@ -578,22 +579,25 @@ def execute_paint_pipeline(
                 config=RenderConfig(num_views=min(8, num_views), image_size=min(512, image_size)),
             )
     else:
-        from amspaint.segment.sam_lifter import Sam2MeshLifter, SamLifterConfig
+        from amspaint.segment.sam_lifter import SamLifterConfig, create_mesh_lifter
 
-        # 1. Multi-view ModernGL render
-        emit_progress(progress_cb, "render", 0.02, f"Rendering {num_views} Fibonacci sphere views...")
-        render_cfg = RenderConfig(num_views=num_views, image_size=image_size)
-        views = render_multiview(
-            bundle.proxy_mesh,
-            config=render_cfg,
-            progress_cb=lambda _s, f, m: emit_progress(progress_cb, "render", 0.02 + 0.18 * f, m),
-        )
+        lifter = create_mesh_lifter(lifter_backend)
+        if lifter.backend_name != "sam2" and lifter.is_available() and use_vlm:
+            views = []
+        else:
+            # 1. Multi-view ModernGL render
+            emit_progress(progress_cb, "render", 0.02, f"Rendering {num_views} Fibonacci sphere views...")
+            render_cfg = RenderConfig(num_views=num_views, image_size=image_size)
+            views = render_multiview(
+                bundle.proxy_mesh,
+                config=render_cfg,
+                progress_cb=lambda _s, f, m: emit_progress(progress_cb, "render", 0.02 + 0.18 * f, m),
+            )
 
-        # 2. SAM 2.1 segmentation & 3D lifting
-        emit_progress(progress_cb, "sam", 0.20, "Running SAM 2.1 multi-view segmentation...")
-        lifter = Sam2MeshLifter()
+        # 2. 3D segmentation & lifting (native 3D part-field or SAM 2.1 fallback)
+        emit_progress(progress_cb, "sam", 0.20, f"Running {lifter.backend_name} 3D segmentation...")
         try:
-            seg = lifter.segment_mesh_views(
+            seg = lifter.segment_mesh(
                 bundle.proxy_mesh,
                 views,
                 config=SamLifterConfig(auto_symmetry=auto_symmetry),
