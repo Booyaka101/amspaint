@@ -324,3 +324,35 @@ def test_swap_planner_and_plan_mesh_swap_order_integration() -> None:
     assert single_res.matrix_mm3[0, 0] == 0.0
     assert single_res.vector_mm3.shape == (2,)
     assert np.all(single_res.vector_mm3 == 140.0)
+
+
+def test_flush_matrix_and_tsp_edge_cases_single_slot_duplicates_unknown_polymers() -> None:
+    # 1-slot Held-Karp TSP produces zero swaps and zero flush across active & empty layers
+    single_mat = compute_flush_volumes_matrix(["#FFFFFF"]).matrix_mm3
+    plan_one = optimize_layer_swap_order(
+        np.array([[True], [True], [False], [True]], dtype=bool),
+        single_mat,
+    )
+    assert plan_one.used_exact_dp is True
+    assert plan_one.total_swaps == 0
+    assert plan_one.total_flush_mm3 == 0.0
+    assert plan_one.layer_orders == [(0,), (0,), (), (0,)]
+
+    # Duplicate filament colors & unknown polymer types remain finite, bounded, with zero diagonal
+    dup_res = compute_flush_volumes_matrix(
+        ["#FFFFFF", "#FFFFFF", "#000000"],
+        filament_types=["PLA", "PA6-CF", "UNKNOWN_POLYMER"],
+    )
+    assert dup_res.matrix_mm3.shape == (3, 3)
+    np.testing.assert_array_equal(np.diag(dup_res.matrix_mm3), np.zeros(3))
+    assert dup_res.matrix_mm3[0, 1] > 107.0  # cross-polymer bonus even for identical colors
+    assert dup_res.matrix_mm3[2, 0] > 2.0 * dup_res.matrix_mm3[0, 2]
+
+    # Non-zero diagonal in a custom flush matrix must never penalize carryover transitions
+    custom_nonzero_diag = np.array([[500.0, 100.0], [100.0, 500.0]], dtype=np.float64)
+    plan_diag = optimize_layer_swap_order(
+        np.array([[True, True], [True, True]], dtype=bool),
+        custom_nonzero_diag,
+    )
+    assert plan_diag.total_swaps == 2
+    assert plan_diag.total_flush_mm3 == pytest.approx(200.0)

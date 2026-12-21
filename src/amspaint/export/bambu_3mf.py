@@ -736,6 +736,10 @@ def read_bambu_3mf(path: str | Path, strict: bool = True) -> Bambu3MFData:
             if parsed_flush_mat_flat is not None
             else None
         )
+        if parsed_flush_mat is not None and not np.allclose(np.diag(parsed_flush_mat), 0.0):
+            if strict:
+                raise ValueError("flush_volumes_matrix diagonal entries must be 0")
+            parsed_flush_mat = None
         parsed_flush_vec = _parse_flush_array(
             project_settings.get("flush_volumes_vector"),
             2 * n_slots,
