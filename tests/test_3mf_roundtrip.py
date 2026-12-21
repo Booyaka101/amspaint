@@ -20,6 +20,7 @@ from amspaint.export.bambu_3mf import (
     read_bambu_3mf,
 )
 from amspaint.export.project_io import AmspaintProject, load_amspaint_project, save_amspaint_project
+from amspaint.optimize.swap_planner import compute_rack_flush_volumes
 from amspaint.presets.spools import default_rack, parse_spools_spec
 
 
@@ -168,3 +169,86 @@ def test_exported_3mf_opens_in_local_prusaslicer(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert "number_of_facets = 80" in proc.stdout
     assert "manifold = yes" in proc.stdout
+
+
+def test_3mf_serializes_and_roundtrips_asymmetric_flush_matrix_and_vector(tmp_path: Path) -> None:
+    mesh = trimesh.creation.icosphere(subdivisions=1, radius=10.0)
+    face_slots = np.arange(len(mesh.faces), dtype=np.int32) % 4
+    rack = parse_spools_spec("#000000:black:PLA;#FFFFFF:white:PLA;#C12E1F:red:PLA;#F4EE2A:yellow:PLA")
+    expected = compute_rack_flush_volumes(rack)
+
+    out_3mf = tmp_path / "asymmetric_flush.3mf"
+    export_bambu_3mf(out_3mf, mesh.vertices, mesh.faces, face_slots, rack=rack, model_name="flush_test")
+
+    with zipfile.ZipFile(out_3mf, "r") as zf:
+        proj = json.loads(zf.read("Metadata/project_settings.config").decode("utf-8"))
+        assert "flush_volumes_matrix" in proj
+        assert "flush_volumes_vector" in proj
+        assert len(proj["flush_volumes_matrix"]) == 16
+        assert len(proj["flush_volumes_vector"]) == 8
+        assert proj["flush_volumes_matrix"][0] == "0"
+        # Row 0 col 1 = Black->White; Row 1 col 0 = White->Black
+        assert float(proj["flush_volumes_matrix"][1]) > 2.5 * float(proj["flush_volumes_matrix"][4])
+
+    parsed = read_bambu_3mf(out_3mf, strict=True)
+    assert parsed.flush_volumes_matrix is not None
+    assert parsed.flush_volumes_vector is not None
+    assert parsed.flush_volumes_matrix.shape == (4, 4)
+    assert parsed.flush_volumes_vector.shape == (8,)
+    np.testing.assert_allclose(parsed.flush_volumes_matrix, expected.matrix_mm3, atol=1e-6)
+    np.testing.assert_allclose(parsed.flush_volumes_vector, expected.vector_mm3, atol=1e-6)
+
+    # Custom explicit flush matrix override round-trips and validates shape
+    custom_mat = np.array(
+        [
+            [0.0, 650.0, 300.0, 420.0],
+            [180.0, 0.0, 190.0, 150.0],
+            [210.0, 520.0, 0.0, 260.0],
+            [195.0, 240.0, 220.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    custom_3mf = tmp_path / "custom_flush.3mf"
+    export_bambu_3mf(custom_3mf, mesh.vertices, mesh.faces, face_slots, rack=rack, flush_matrix_mm3=custom_mat)
+    parsed_custom = read_bambu_3mf(custom_3mf, strict=True)
+    assert parsed_custom.flush_volumes_matrix is not None
+    np.testing.assert_allclose(parsed_custom.flush_volumes_matrix, custom_mat, atol=1e-6)
+
+    with pytest.raises(ValueError, match="does not match rack slot count"):
+        export_bambu_3mf(
+            tmp_path / "bad_shape.3mf",
+            mesh.vertices,
+            mesh.faces,
+            face_slots,
+            rack=rack,
+            flush_matrix_mm3=np.zeros((2, 2)),
+        )
+
+    bad_diag = custom_mat.copy()
+    bad_diag[0, 0] = 50.0
+    with pytest.raises(ValueError, match="diagonal entries must be 0"):
+        export_bambu_3mf(
+            tmp_path / "bad_diag.3mf",
+            mesh.vertices,
+            mesh.faces,
+            face_slots,
+            rack=rack,
+            flush_matrix_mm3=bad_diag,
+        )
+
+    # Corrupt flush_volumes_matrix length triggers strict validation failure, lenient skips cleanly
+    bad_3mf = tmp_path / "corrupt_flush_len.3mf"
+    with zipfile.ZipFile(out_3mf, "r") as zin, zipfile.ZipFile(bad_3mf, "w") as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "Metadata/project_settings.config":
+                cfg = json.loads(raw.decode("utf-8"))
+                cfg["flush_volumes_matrix"] = ["0", "140", "140"]  # invalid length 3 != 16
+                raw = json.dumps(cfg).encode("utf-8")
+            zout.writestr(item, raw)
+
+    with pytest.raises(ValueError, match="flush_volumes_matrix length mismatch"):
+        read_bambu_3mf(bad_3mf, strict=True)
+
+    lenient = read_bambu_3mf(bad_3mf, strict=False)
+    assert lenient.flush_volumes_matrix is None

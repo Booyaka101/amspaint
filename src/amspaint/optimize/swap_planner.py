@@ -4,13 +4,21 @@ from __future__ import annotations
 
 import heapq
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
+
+from amspaint.presets.spools import hex_to_rgb_f32, normalize_hex_color
+from amspaint.segment.texture_painter import ciede2000, srgb_to_lab
+
+if TYPE_CHECKING:
+    from amspaint.presets.spools import SpoolRack
 
 
 def _downsample_layer_profile(active_spools_per_layer: np.ndarray, max_bins: int = 160) -> list[int]:
@@ -149,6 +157,37 @@ def _compute_layer_bounds(
     return l0, l1, n_layers, z0
 
 
+def _build_layer_active_matrix(
+    l0: np.ndarray,
+    l1: np.ndarray,
+    face_slots: np.ndarray,
+    n_layers: int,
+    min_slots: int = 0,
+) -> tuple[np.ndarray, int]:
+    """Compute boolean ``(n_layers, n_slots)`` active-spool occupancy via difference array."""
+    if l0.size == 0 or n_layers == 0:
+        return np.zeros((max(0, n_layers), max(0, min_slots)), dtype=bool), max(0, min_slots)
+
+    valid = face_slots >= 0
+    if not np.any(valid):
+        return np.zeros((n_layers, max(0, min_slots)), dtype=bool), max(0, min_slots)
+
+    v_l0 = l0[valid]
+    v_l1 = l1[valid]
+    v_slots = face_slots[valid].astype(np.int64, copy=False)
+    n_slots = max(int(v_slots.max()) + 1, int(min_slots))
+
+    # Difference array via bincount gives exact per-(layer, slot) active counts in <1ms.
+    buf_len = (n_layers + 1) * n_slots
+    start_idx = v_l0.astype(np.int64) * n_slots + v_slots
+    end_idx = (v_l1.astype(np.int64) + 1) * n_slots + v_slots
+    diff = np.bincount(start_idx, minlength=buf_len) - np.bincount(
+        end_idx, minlength=buf_len
+    )
+    layer_counts = np.cumsum(diff.reshape(n_layers + 1, n_slots)[:-1], axis=0)
+    return layer_counts > 0, n_slots
+
+
 def _count_swaps_from_bins(
     l0: np.ndarray,
     l1: np.ndarray,
@@ -172,8 +211,8 @@ def _count_swaps_from_bins(
             swap_seconds=swap_seconds,
         )
 
-    valid = face_slots >= 0
-    if not np.any(valid):
+    layer_active, n_slots = _build_layer_active_matrix(l0, l1, face_slots, n_layers)
+    if n_slots == 0:
         return SwapStats(
             total_swaps=0,
             swap_affected_layers=0,
@@ -187,20 +226,6 @@ def _count_swaps_from_bins(
             swap_seconds=swap_seconds,
         )
 
-    v_l0 = l0[valid]
-    v_l1 = l1[valid]
-    v_slots = face_slots[valid].astype(np.int64, copy=False)
-    n_slots = int(v_slots.max()) + 1
-
-    # Difference array via bincount gives exact per-(layer, slot) active counts in <1ms.
-    buf_len = (n_layers + 1) * n_slots
-    start_idx = v_l0.astype(np.int64) * n_slots + v_slots
-    end_idx = (v_l1.astype(np.int64) + 1) * n_slots + v_slots
-    diff = np.bincount(start_idx, minlength=buf_len) - np.bincount(
-        end_idx, minlength=buf_len
-    )
-    layer_counts = np.cumsum(diff.reshape(n_layers + 1, n_slots)[:-1], axis=0)
-    layer_active = layer_counts > 0
     active_per_layer = layer_active.sum(axis=1, dtype=np.int32)
 
     if n_slots <= 63:
@@ -314,6 +339,8 @@ class SwapPlanner:
         layer_height_mm: float = 0.20,
         flush_grams_per_swap: float = 0.45,
         swap_seconds: float = 38.0,
+        flush_matrix_mm3: np.ndarray | None = None,
+        rack: SpoolRack | None = None,
     ) -> None:
         self.vertices = np.asarray(vertices, dtype=np.float64)
         self.faces = np.asarray(faces, dtype=np.int64)
@@ -321,6 +348,10 @@ class SwapPlanner:
         self.layer_height_mm = float(layer_height_mm)
         self.flush_grams_per_swap = float(flush_grams_per_swap)
         self.swap_seconds = float(swap_seconds)
+        self.rack = rack
+        self.flush_matrix_mm3 = (
+            _validate_flush_matrix(flush_matrix_mm3) if flush_matrix_mm3 is not None else None
+        )
 
         if self.vertices.ndim != 2 or self.vertices.shape[1] != 3:
             raise ValueError(f"vertices must have shape (N, 3), got {self.vertices.shape}")
@@ -424,6 +455,37 @@ class SwapPlanner:
             self.layer_height_mm,
             self.flush_grams_per_swap,
             self.swap_seconds,
+        )
+
+    def plan_swap_order(
+        self,
+        flush_matrix_mm3: np.ndarray | None = None,
+        *,
+        rack: SpoolRack | None = None,
+        flush_config: FlushVolumeConfig | None = None,
+        face_slots: np.ndarray | None = None,
+    ) -> LayerSwapPlan:
+        """Compute exact per-layer filament ordering minimizing asymmetric purge volume."""
+        slots = self.face_slots if face_slots is None else np.asarray(face_slots, dtype=np.int32)
+        cfg = flush_config or FlushVolumeConfig()
+        resolved_matrix: np.ndarray | None = flush_matrix_mm3
+        if resolved_matrix is None:
+            use_rack = rack or self.rack
+            if use_rack is not None:
+                resolved_matrix = compute_rack_flush_volumes(use_rack, config=cfg).matrix_mm3
+            elif self.flush_matrix_mm3 is not None:
+                resolved_matrix = self.flush_matrix_mm3
+        if resolved_matrix is None:
+            raise ValueError("plan_swap_order requires flush_matrix_mm3 or a SpoolRack")
+
+        mat = _validate_flush_matrix(resolved_matrix)
+        layer_active, _ = _build_layer_active_matrix(
+            self.l0, self.l1, slots, self.n_layers, min_slots=mat.shape[0]
+        )
+        return optimize_layer_swap_order(
+            layer_active,
+            mat,
+            filament_density_g_cm3=cfg.filament_density_g_cm3,
         )
 
     def _build_islands(
@@ -977,4 +1039,503 @@ def merge_small_islands(
         min_faces=min_faces,
         min_area_mm2=min_area_mm2,
         target_swaps_slider=target_swaps_slider,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Asymmetric CIELAB Directional Flush Volumes & Exact Held-Karp Per-Layer TSP
+# ---------------------------------------------------------------------------
+
+MAX_EXACT_TSP_SLOTS = 16
+
+
+def _format_flush_value(val: float) -> str:
+    """Format a purge volume (mm^3) as a compact Bambu/Orca config float string."""
+    rounded = round(float(val), 1)
+    if abs(rounded - round(rounded)) < 1e-9:
+        return str(round(rounded))
+    return f"{rounded:.1f}"
+
+
+def _flush_vector_from_matrix(mat: np.ndarray, default_vector_mm3: float = 140.0) -> np.ndarray:
+    """Derive Bambu/Orca ``2*K`` interleaved ``[unload_i, load_i]`` vector from a flush matrix."""
+    k = int(mat.shape[0])
+    if k == 1:
+        return np.array([default_vector_mm3, default_vector_mm3], dtype=np.float64)
+    row_mean = mat.sum(axis=1) / float(k - 1)
+    col_mean = mat.sum(axis=0) / float(k - 1)
+    vec = np.empty(2 * k, dtype=np.float64)
+    vec[0::2] = np.round(0.5 * row_mean, 1)
+    vec[1::2] = np.round(0.5 * col_mean, 1)
+    return vec
+
+
+def _validate_flush_matrix(matrix: np.ndarray) -> np.ndarray:
+    """Validate and coerce an ``(N, N)`` non-negative finite purge volume matrix."""
+    arr = np.asarray(matrix, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] != arr.shape[1] or arr.shape[0] == 0:
+        raise ValueError(f"flush_matrix_mm3 must be a non-empty square 2D array, got {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("flush_matrix_mm3 must contain only finite values")
+    if np.any(arr < 0.0):
+        raise ValueError("flush_matrix_mm3 entries must be >= 0")
+    return arr
+
+
+@dataclass(frozen=True, slots=True)
+class FlushVolumeConfig:
+    """Physically grounded asymmetric CIELAB purge volume parameters."""
+
+    min_flush_mm3: float = 107.0
+    max_flush_mm3: float = 800.0
+    base_flush_mm3: float = 107.0
+    delta_e_scale: float = 2.2
+    dark_to_light_gain: float = 3.2
+    light_to_dark_discount: float = 0.50
+    chroma_carryover_gain: float = 1.2
+    material_change_bonus_mm3: float = 120.0
+    metric: Literal["ciede2000", "cie76"] = "ciede2000"
+    global_multiplier: float = 1.0
+    filament_density_g_cm3: float = 1.24
+    default_vector_mm3: float = 140.0
+
+    def __post_init__(self) -> None:
+        if self.metric not in ("ciede2000", "cie76"):
+            raise ValueError(f"metric must be 'ciede2000' or 'cie76', got {self.metric!r}")
+        if self.min_flush_mm3 < 0.0 or self.base_flush_mm3 < 0.0:
+            raise ValueError("min_flush_mm3 and base_flush_mm3 must be >= 0")
+        if self.max_flush_mm3 < self.min_flush_mm3:
+            raise ValueError("max_flush_mm3 must be >= min_flush_mm3")
+        if not 0.0 < self.light_to_dark_discount <= 1.0:
+            raise ValueError("light_to_dark_discount must be in (0, 1]")
+        if self.global_multiplier < 0.0:
+            raise ValueError("global_multiplier must be >= 0")
+        if self.filament_density_g_cm3 <= 0.0:
+            raise ValueError("filament_density_g_cm3 must be > 0")
+
+
+@dataclass(slots=True)
+class FlushMatrixResult:
+    """Computed asymmetric purge matrix ``(K, K)`` and unload/load vector ``(2*K,)``."""
+
+    matrix_mm3: np.ndarray
+    vector_mm3: np.ndarray
+    colors_hex: list[str]
+    lab_colors: np.ndarray
+    metric: str
+    density_g_cm3: float = 1.24
+
+    def to_project_settings_dict(self) -> dict[str, list[str]]:
+        """Serialize as Bambu Studio / OrcaSlicer ``project_settings.config`` entries."""
+        return {
+            "flush_volumes_matrix": [_format_flush_value(v) for v in self.matrix_mm3.ravel().tolist()],
+            "flush_volumes_vector": [_format_flush_value(v) for v in self.vector_mm3.tolist()],
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "metric": self.metric,
+            "colors_hex": list(self.colors_hex),
+            "matrix_mm3": np.round(self.matrix_mm3, 1).tolist(),
+            "vector_mm3": np.round(self.vector_mm3, 1).tolist(),
+            "density_g_cm3": self.density_g_cm3,
+        }
+
+
+def compute_flush_volumes_matrix(
+    colors_hex: Sequence[str],
+    *,
+    config: FlushVolumeConfig | None = None,
+    flush_multipliers: Sequence[float] | None = None,
+    filament_types: Sequence[str] | None = None,
+) -> FlushMatrixResult:
+    """Compute an asymmetric directional purge matrix (mm^3) between filament colors.
+
+    Dark-to-light transitions require substantially higher purge volumes than
+    light-to-dark transitions because residual dark pigment stains lighter
+    polymers in the hotend melt zone, while dark targets mask pale carryover.
+    High-chroma sources transitioning into light low-chroma targets (such as
+    red into white) also receive a chroma-carryover boost, and cross-polymer
+    transitions (such as PLA <-> PETG) receive an extra immiscibility purge.
+    """
+    cfg = config or FlushVolumeConfig()
+    norm_colors = [normalize_hex_color(c) for c in colors_hex]
+    k = len(norm_colors)
+    if k == 0:
+        raise ValueError("colors_hex must contain at least one filament color")
+
+    rgb = np.array([hex_to_rgb_f32(c) for c in norm_colors], dtype=np.float64)
+    lab = srgb_to_lab(rgb)
+    L = lab[:, 0]
+    chroma = np.hypot(lab[:, 1], lab[:, 2])
+
+    if cfg.metric == "ciede2000":
+        delta_e = ciede2000(lab[:, None, :], lab[None, :, :])
+    else:
+        delta_e = np.linalg.norm(lab[:, None, :] - lab[None, :, :], axis=-1)
+
+    # Lightness polarity: dL > 0 is dark -> light (hard), dL < 0 is light -> dark (easy).
+    dL = L[None, :] - L[:, None]
+    source_darkness = 1.0 - np.clip(L[:, None] / 100.0, 0.0, 1.0)
+    target_lightness = np.clip(L[None, :] / 100.0, 0.0, 1.0)
+
+    dark_to_light = cfg.dark_to_light_gain * np.maximum(0.0, dL) * (1.0 + 0.35 * source_darkness)
+    light_to_dark_scale = 1.0 - (1.0 - cfg.light_to_dark_discount) * np.clip(-dL / 100.0, 0.0, 1.0)
+    chroma_carryover = (
+        cfg.chroma_carryover_gain * np.maximum(0.0, chroma[:, None] - chroma[None, :]) * target_lightness
+    )
+
+    mat = cfg.base_flush_mm3 + cfg.delta_e_scale * delta_e * light_to_dark_scale + dark_to_light + chroma_carryover
+
+    if filament_types is not None:
+        if len(filament_types) != k:
+            raise ValueError(f"filament_types length ({len(filament_types)}) must match colors_hex ({k})")
+        ftypes = [t.strip().upper() for t in filament_types]
+        for i in range(k):
+            for j in range(k):
+                if i != j and ftypes[i] != ftypes[j]:
+                    mat[i, j] += cfg.material_change_bonus_mm3
+
+    if flush_multipliers is not None:
+        if len(flush_multipliers) != k:
+            raise ValueError(f"flush_multipliers length ({len(flush_multipliers)}) must match colors_hex ({k})")
+        mult = np.asarray(flush_multipliers, dtype=np.float64)
+        if not np.all(np.isfinite(mult)) or np.any(mult < 0.0):
+            raise ValueError("flush_multipliers must be finite and >= 0")
+        pair_mult = 0.65 * mult[:, None] + 0.35 * mult[None, :]
+        mat = mat * pair_mult
+
+    mat = mat * cfg.global_multiplier
+    floor_val = cfg.min_flush_mm3 if cfg.global_multiplier > 0.0 else 0.0
+    mat = np.clip(mat, floor_val, cfg.max_flush_mm3)
+    np.fill_diagonal(mat, 0.0)
+    mat = np.round(mat, 1)
+
+    vec = _flush_vector_from_matrix(mat, default_vector_mm3=cfg.default_vector_mm3)
+
+    return FlushMatrixResult(
+        matrix_mm3=mat,
+        vector_mm3=vec,
+        colors_hex=norm_colors,
+        lab_colors=lab,
+        metric=cfg.metric,
+        density_g_cm3=cfg.filament_density_g_cm3,
+    )
+
+
+def compute_rack_flush_volumes(
+    rack: SpoolRack,
+    *,
+    config: FlushVolumeConfig | None = None,
+) -> FlushMatrixResult:
+    """Compute asymmetric CIELAB flush matrix and vector directly from a :class:`SpoolRack`."""
+    return compute_flush_volumes_matrix(
+        colors_hex=[s.color_hex for s in rack.slots],
+        config=config,
+        flush_multipliers=[s.flush_multiplier for s in rack.slots],
+        filament_types=[s.filament_type for s in rack.slots],
+    )
+
+
+@dataclass(slots=True)
+class LayerSwapPlan:
+    """Globally optimized per-layer filament swap order minimizing asymmetric purge waste."""
+
+    layer_orders: list[tuple[int, ...]]
+    total_flush_mm3: float
+    total_flush_grams: float
+    naive_flush_mm3: float
+    flush_saved_mm3: float
+    flush_pct_saved: float
+    total_swaps: int
+    naive_swaps: int
+    layer_flush_mm3: np.ndarray
+    used_exact_dp: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_layers": len(self.layer_orders),
+            "total_flush_mm3": round(self.total_flush_mm3, 2),
+            "total_flush_grams": round(self.total_flush_grams, 3),
+            "naive_flush_mm3": round(self.naive_flush_mm3, 2),
+            "flush_saved_mm3": round(self.flush_saved_mm3, 2),
+            "flush_pct_saved": round(self.flush_pct_saved, 2),
+            "total_swaps": self.total_swaps,
+            "naive_swaps": self.naive_swaps,
+            "used_exact_dp": self.used_exact_dp,
+        }
+
+
+@lru_cache(maxsize=16)
+def _popcount_buckets(m: int) -> tuple[np.ndarray, ...]:
+    """Group non-empty bitmasks in ``1..(1<<m)-2`` by popcount ``k = 1..m-1``."""
+    masks = np.arange(1, (1 << m) - 1, dtype=np.int32)
+    counts = np.zeros(masks.shape[0], dtype=np.int8)
+    for bit in range(m):
+        counts += ((masks >> bit) & 1).astype(np.int8)
+    return tuple(masks[counts == k] for k in range(1, m))
+
+
+def _held_karp_single_layer(
+    w_loc: np.ndarray,
+    entry_cost: np.ndarray,
+) -> tuple[np.ndarray, list[tuple[int, ...]]]:
+    """Exact vectorized Held-Karp DP for one layer with ``m <= 16`` active slots."""
+    m = int(w_loc.shape[0])
+    if m == 1:
+        return entry_cost.astype(np.float64, copy=True), [(0,)]
+    if m == 2:
+        end_costs = np.array(
+            [entry_cost[1] + w_loc[1, 0], entry_cost[0] + w_loc[0, 1]],
+            dtype=np.float64,
+        )
+        return end_costs, [(1, 0), (0, 1)]
+
+    n_masks = 1 << m
+    dp = np.full((n_masks, m), np.inf, dtype=np.float64)
+    parent = np.full((n_masks, m), -1, dtype=np.int8)
+    for i in range(m):
+        dp[1 << i, i] = entry_cost[i]
+
+    buckets = _popcount_buckets(m)
+    for masks_k in buckets:
+        for j in range(m):
+            bit_j = 1 << j
+            sub_masks = masks_k[(masks_k & bit_j) == 0]
+            if sub_masks.size == 0:
+                continue
+            scores = dp[sub_masks] + w_loc[:, j]
+            best_i = np.argmin(scores, axis=1)
+            next_masks = sub_masks | bit_j
+            dp[next_masks, j] = scores[np.arange(sub_masks.size), best_i]
+            parent[next_masks, j] = best_i.astype(np.int8)
+
+    full_mask = n_masks - 1
+    end_costs = dp[full_mask].copy()
+    paths_by_end: list[tuple[int, ...]] = []
+    for end_idx in range(m):
+        rev_path: list[int] = []
+        mask = full_mask
+        cur = end_idx
+        while cur >= 0:
+            rev_path.append(cur)
+            prev = int(parent[mask, cur])
+            mask ^= 1 << cur
+            cur = prev
+        rev_path.reverse()
+        paths_by_end.append(tuple(rev_path))
+    return end_costs, paths_by_end
+
+
+def _heuristic_single_layer(
+    w_loc: np.ndarray,
+    entry_cost: np.ndarray,
+) -> tuple[np.ndarray, list[tuple[int, ...]]]:
+    """Nearest-neighbor + 2-opt fallback for layers with ``> 16`` active slots."""
+    m = int(w_loc.shape[0])
+    end_costs = np.full(m, np.inf, dtype=np.float64)
+    paths_by_end: list[tuple[int, ...]] = [tuple(range(m)) for _ in range(m)]
+    for end_idx in range(m):
+        remaining = [i for i in range(m) if i != end_idx]
+        start_idx = min(remaining, key=lambda s: (float(entry_cost[s]), s))
+        path = [start_idx]
+        unvisited = set(remaining)
+        unvisited.remove(start_idx)
+        while unvisited:
+            cur = path[-1]
+            nxt = min(unvisited, key=lambda v: (float(w_loc[cur, v]), v))
+            path.append(nxt)
+            unvisited.remove(nxt)
+        path.append(end_idx)
+        cost = float(entry_cost[path[0]]) + sum(
+            float(w_loc[path[i], path[i + 1]]) for i in range(m - 1)
+        )
+        end_costs[end_idx] = cost
+        paths_by_end[end_idx] = tuple(path)
+    return end_costs, paths_by_end
+
+
+def _evaluate_layer_orders(
+    orders: list[tuple[int, ...]],
+    flush_matrix_mm3: np.ndarray,
+) -> tuple[float, int, np.ndarray]:
+    """Evaluate total asymmetric flush (mm^3), swap count, and per-layer flush array."""
+    n_layers = len(orders)
+    per_layer = np.zeros(n_layers, dtype=np.float64)
+    total_flush = 0.0
+    total_swaps = 0
+    prev_slot: int | None = None
+
+    for idx, order in enumerate(orders):
+        if not order:
+            continue
+        layer_cost = 0.0
+        for s in order:
+            if prev_slot is not None and prev_slot != s:
+                layer_cost += float(flush_matrix_mm3[prev_slot, s])
+                total_swaps += 1
+            prev_slot = s
+        per_layer[idx] = layer_cost
+        total_flush += layer_cost
+
+    return total_flush, total_swaps, per_layer
+
+
+def optimize_layer_swap_order(
+    layer_active: np.ndarray,
+    flush_matrix_mm3: np.ndarray,
+    *,
+    filament_density_g_cm3: float = 1.24,
+) -> LayerSwapPlan:
+    """Optimize per-layer filament print order via exact Held-Karp DP across Z layers.
+
+    For every layer with ``<= 16`` active AMS slots, computes the globally optimal
+    per-layer filament permutation sequence minimizing total directional flush
+    volume (including cross-layer carryover transitions).
+    """
+    mat = _validate_flush_matrix(flush_matrix_mm3)
+    active = np.asarray(layer_active, dtype=bool)
+    if active.ndim != 2:
+        raise ValueError(f"layer_active must be 2D (L, K), got {active.shape}")
+    n_layers, n_cols = active.shape
+    if n_cols > mat.shape[0]:
+        raise ValueError(
+            f"layer_active has {n_cols} slots, but flush_matrix_mm3 has size {mat.shape[0]}"
+        )
+    if filament_density_g_cm3 <= 0.0:
+        raise ValueError("filament_density_g_cm3 must be > 0")
+
+    layer_slots: list[tuple[int, ...]] = [
+        tuple(int(s) for s in np.flatnonzero(active[i])) for i in range(n_layers)
+    ]
+    non_empty_indices = [i for i, sl in enumerate(layer_slots) if sl]
+
+    if not non_empty_indices:
+        return LayerSwapPlan(
+            layer_orders=[() for _ in range(n_layers)],
+            total_flush_mm3=0.0,
+            total_flush_grams=0.0,
+            naive_flush_mm3=0.0,
+            flush_saved_mm3=0.0,
+            flush_pct_saved=0.0,
+            total_swaps=0,
+            naive_swaps=0,
+            layer_flush_mm3=np.zeros(n_layers, dtype=np.float64),
+            used_exact_dp=True,
+        )
+
+    used_exact = True
+    prev_slots: tuple[int, ...] | None = None
+    prev_dp: np.ndarray | None = None
+    entry_prev_history: list[np.ndarray] = []
+    paths_history: list[list[tuple[int, ...]]] = []
+    local_mat_cache: dict[tuple[int, ...], np.ndarray] = {}
+    dp_cache: dict[tuple[tuple[int, ...], tuple[float, ...]], tuple[np.ndarray, list[tuple[int, ...]]]] = {}
+
+    for layer_idx in non_empty_indices:
+        slots_t = layer_slots[layer_idx]
+        m = len(slots_t)
+        w_loc = local_mat_cache.get(slots_t)
+        if w_loc is None:
+            idx_arr = np.array(slots_t, dtype=np.intp)
+            w_loc = mat[np.ix_(idx_arr, idx_arr)]
+            local_mat_cache[slots_t] = w_loc
+
+        if prev_dp is None or prev_slots is None:
+            entry_cost = np.zeros(m, dtype=np.float64)
+            entry_prev = np.full(m, -1, dtype=np.int32)
+        else:
+            prev_idx = np.array(prev_slots, dtype=np.intp)
+            curr_idx = np.array(slots_t, dtype=np.intp)
+            # trans[u, i] = prev_dp[u] + W[prev_slots[u], slots_t[i]]
+            # Tiny 1e-12 nudge for non-carryover edges breaks zero-cost ties in favor of fewer swaps.
+            boundary = mat[np.ix_(prev_idx, curr_idx)]
+            swap_tie = (prev_idx[:, None] != curr_idx[None, :]).astype(np.float64) * 1e-12
+            trans = prev_dp[:, None] + boundary + swap_tie
+            best_u = np.argmin(trans, axis=0).astype(np.int32)
+            entry_cost = prev_dp[best_u] + boundary[best_u, np.arange(m)]
+            entry_prev = best_u
+
+        c_min = float(entry_cost.min())
+        norm_entry = entry_cost - c_min
+        cache_key = (slots_t, tuple(np.round(norm_entry, 9).tolist()))
+        cached = dp_cache.get(cache_key)
+        if cached is not None:
+            norm_end_costs, paths_by_end = cached
+        elif m <= MAX_EXACT_TSP_SLOTS:
+            norm_end_costs, paths_by_end = _held_karp_single_layer(w_loc, norm_entry)
+            dp_cache[cache_key] = (norm_end_costs, paths_by_end)
+        else:
+            used_exact = False
+            norm_end_costs, paths_by_end = _heuristic_single_layer(w_loc, norm_entry)
+            dp_cache[cache_key] = (norm_end_costs, paths_by_end)
+
+        curr_dp = norm_end_costs + c_min
+        entry_prev_history.append(entry_prev)
+        paths_history.append(paths_by_end)
+        prev_slots = slots_t
+        prev_dp = curr_dp
+
+    assert prev_dp is not None
+    best_end = int(np.argmin(prev_dp))
+    opt_orders: list[tuple[int, ...]] = [() for _ in range(n_layers)]
+    for step in range(len(non_empty_indices) - 1, -1, -1):
+        layer_idx = non_empty_indices[step]
+        slots_t = layer_slots[layer_idx]
+        local_path = paths_history[step][best_end]
+        opt_orders[layer_idx] = tuple(slots_t[loc] for loc in local_path)
+        if step > 0:
+            best_end = int(entry_prev_history[step][local_path[0]])
+
+    opt_flush, opt_swaps, layer_flush = _evaluate_layer_orders(opt_orders, mat)
+    naive_flush, naive_swaps, _ = _evaluate_layer_orders(layer_slots, mat)
+    saved_mm3 = max(0.0, naive_flush - opt_flush)
+    pct_saved = (100.0 * saved_mm3 / naive_flush) if naive_flush > 0.0 else 0.0
+    total_grams = opt_flush * (filament_density_g_cm3 / 1000.0)
+
+    return LayerSwapPlan(
+        layer_orders=opt_orders,
+        total_flush_mm3=opt_flush,
+        total_flush_grams=total_grams,
+        naive_flush_mm3=naive_flush,
+        flush_saved_mm3=saved_mm3,
+        flush_pct_saved=pct_saved,
+        total_swaps=opt_swaps,
+        naive_swaps=naive_swaps,
+        layer_flush_mm3=layer_flush,
+        used_exact_dp=used_exact,
+    )
+
+
+def plan_mesh_swap_order(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    face_slots: np.ndarray,
+    flush_matrix_mm3: np.ndarray,
+    *,
+    layer_height_mm: float = 0.20,
+    filament_density_g_cm3: float = 1.24,
+) -> LayerSwapPlan:
+    """One-shot wrapper computing optimal per-layer filament order for a painted mesh."""
+    v_arr = np.asarray(vertices, dtype=np.float64)
+    f_arr = np.asarray(faces, dtype=np.int64)
+    s_arr = np.asarray(face_slots, dtype=np.int32)
+    mat = _validate_flush_matrix(flush_matrix_mm3)
+    if f_arr.size == 0:
+        return optimize_layer_swap_order(
+            np.zeros((0, mat.shape[0]), dtype=bool),
+            mat,
+            filament_density_g_cm3=filament_density_g_cm3,
+        )
+    tri_z = v_arr[f_arr, 2]
+    l0, l1, n_layers, _ = _compute_layer_bounds(
+        tri_z.min(axis=1), tri_z.max(axis=1), float(layer_height_mm)
+    )
+    layer_active, _ = _build_layer_active_matrix(
+        l0, l1, s_arr, n_layers, min_slots=mat.shape[0]
+    )
+    return optimize_layer_swap_order(
+        layer_active,
+        mat,
+        filament_density_g_cm3=filament_density_g_cm3,
     )

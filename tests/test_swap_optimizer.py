@@ -2,10 +2,24 @@
 
 from __future__ import annotations
 
+import itertools
+import time
+
 import numpy as np
+import pytest
 import trimesh
 
-from amspaint.optimize.swap_planner import SwapPlanner, compute_swap_stats, merge_small_islands
+from amspaint.optimize.swap_planner import (
+    FlushVolumeConfig,
+    SwapPlanner,
+    compute_flush_volumes_matrix,
+    compute_rack_flush_volumes,
+    compute_swap_stats,
+    merge_small_islands,
+    optimize_layer_swap_order,
+    plan_mesh_swap_order,
+)
+from amspaint.presets.spools import SpoolRack, SpoolSlot, default_rack, parse_spools_spec
 
 
 def test_z_layer_swap_counting_banded_vs_interleaved() -> None:
@@ -139,3 +153,174 @@ def test_disconnected_multi_shell_merging_and_progressive_slider() -> None:
     assert res_mid.after_swaps < res_zero.before_swaps
     assert res_high.after_swaps <= res_mid.after_swaps
     assert len(res_high.after_stats.to_dict()["layer_swap_profile"]) <= 160
+
+
+def test_asymmetric_cielab_flush_matrix_physics_and_metrics() -> None:
+    colors = ["#000000", "#FFFFFF", "#C12E1F", "#F4EE2A"]
+    for metric in ("ciede2000", "cie76"):
+        res = compute_flush_volumes_matrix(colors, config=FlushVolumeConfig(metric=metric))
+        mat = res.matrix_mm3
+        vec = res.vector_mm3
+        assert mat.shape == (4, 4)
+        assert vec.shape == (8,)
+        np.testing.assert_array_equal(np.diag(mat), np.zeros(4))
+        off_diag = mat[~np.eye(4, dtype=bool)]
+        assert np.all(off_diag >= 107.0)
+        assert np.all(off_diag <= 800.0)
+
+        # Dark -> Light must require substantially higher purge than Light -> Dark
+        assert mat[0, 1] > 2.5 * mat[1, 0], f"{metric}: Black->White={mat[0, 1]} vs White->Black={mat[1, 0]}"
+        # High-chroma Red -> White must exceed White -> Red
+        assert mat[2, 1] > 2.0 * mat[1, 2], f"{metric}: Red->White={mat[2, 1]} vs White->Red={mat[1, 2]}"
+        # Unload of black > unload of white; load of white > load of black
+        assert vec[0] > vec[2]
+        assert vec[3] > vec[1]
+
+    # Cross-polymer transition (PLA <-> PETG) adds material_change_bonus_mm3
+    same_mat = compute_flush_volumes_matrix(
+        ["#808080", "#909090"],
+        filament_types=["PLA", "PLA"],
+    ).matrix_mm3
+    diff_mat = compute_flush_volumes_matrix(
+        ["#808080", "#909090"],
+        filament_types=["PLA", "PETG"],
+    ).matrix_mm3
+    assert diff_mat[0, 1] > same_mat[0, 1] + 80.0
+
+    # SpoolRack integration and Bambu project_settings formatting
+    rack = default_rack(8)
+    rack_res = compute_rack_flush_volumes(rack)
+    ps = rack_res.to_project_settings_dict()
+    assert len(ps["flush_volumes_matrix"]) == 64
+    assert len(ps["flush_volumes_vector"]) == 16
+    assert ps["flush_volumes_matrix"][0] == "0"
+    assert all(isinstance(v, str) for v in ps["flush_volumes_matrix"])
+
+
+def test_held_karp_tsp_matches_bruteforce_global_optimum() -> None:
+    colors = ["#000000", "#FFFFFF", "#C12E1F", "#F4EE2A"]
+    flush_mat = compute_flush_volumes_matrix(colors).matrix_mm3
+
+    # 4 layers with varying active slot subsets across 4 colors
+    layer_active = np.array(
+        [
+            [True, True, True, False],
+            [True, True, True, True],
+            [True, False, True, True],
+            [True, True, True, True],
+        ],
+        dtype=bool,
+    )
+
+    plan = optimize_layer_swap_order(layer_active, flush_mat)
+    assert plan.used_exact_dp is True
+
+    # Brute-force enumerate EVERY valid multi-layer permutation sequence
+    per_layer_perms = [
+        list(itertools.permutations(np.flatnonzero(layer_active[row]).tolist()))
+        for row in range(layer_active.shape[0])
+    ]
+    best_bf = float("inf")
+    for seq in itertools.product(*per_layer_perms):
+        cost = 0.0
+        prev: int | None = None
+        for layer_ord in seq:
+            for s in layer_ord:
+                if prev is not None and prev != s:
+                    cost += float(flush_mat[prev, s])
+                prev = s
+        best_bf = min(best_bf, cost)
+
+    assert abs(plan.total_flush_mm3 - best_bf) < 1e-6
+    assert plan.total_flush_mm3 < plan.naive_flush_mm3
+    assert plan.flush_saved_mm3 > 0.0
+    assert plan.flush_pct_saved > 0.0
+    assert abs(plan.layer_flush_mm3.sum() - plan.total_flush_mm3) < 1e-6
+
+    # Re-evaluate reconstructed layer_orders directly to verify exact consistency
+    recomputed = 0.0
+    swaps = 0
+    prev_slot: int | None = None
+    for row_idx, order in enumerate(plan.layer_orders):
+        expected_set = set(np.flatnonzero(layer_active[row_idx]).tolist())
+        assert set(order) == expected_set
+        assert len(order) == len(expected_set)
+        for s in order:
+            if prev_slot is not None and prev_slot != s:
+                recomputed += float(flush_mat[prev_slot, s])
+                swaps += 1
+            prev_slot = s
+    assert abs(recomputed - plan.total_flush_mm3) < 1e-6
+    assert swaps == plan.total_swaps
+
+
+def test_held_karp_tsp_full_16_ams_slots_exact_and_fast() -> None:
+    rack = default_rack(16)
+    flush_mat = compute_rack_flush_volumes(rack).matrix_mm3
+
+    # 30 layers: 10 layers with 6 slots, 10 layers with ALL 16 slots, 10 layers with 8 slots
+    layer_active = np.zeros((30, 16), dtype=bool)
+    layer_active[0:10, :6] = True
+    layer_active[10:20, :] = True
+    layer_active[20:30, 8:] = True
+
+    t0 = time.perf_counter()
+    plan = optimize_layer_swap_order(layer_active, flush_mat)
+    elapsed_s = time.perf_counter() - t0
+
+    assert plan.used_exact_dp is True
+    assert plan.total_flush_mm3 < plan.naive_flush_mm3
+    assert plan.flush_pct_saved > 10.0
+    assert elapsed_s < 5.0
+    for idx in range(30):
+        expected = set(np.flatnonzero(layer_active[idx]).tolist())
+        assert set(plan.layer_orders[idx]) == expected
+        assert len(plan.layer_orders[idx]) == len(expected)
+
+
+def test_swap_planner_and_plan_mesh_swap_order_integration() -> None:
+    # Build 3 side-by-side vertical columns: slot 0 (Black), slot 1 (White), slot 2 (Red)
+    cols = []
+    for i in range(3):
+        b = trimesh.creation.box(extents=(6.0, 6.0, 4.0))
+        b.apply_translation((i * 10.0, 0.0, 2.0))
+        cols.append(b)
+    mesh = trimesh.util.concatenate(cols)
+    face_slots = np.concatenate(
+        [np.full(len(c.faces), idx, dtype=np.int32) for idx, c in enumerate(cols)]
+    )
+    rack = parse_spools_spec("#000000:black;#FFFFFF:white;#C12E1F:red")
+    flush_res = compute_rack_flush_volumes(rack)
+
+    planner = SwapPlanner(
+        mesh.vertices,
+        mesh.faces,
+        face_slots,
+        layer_height_mm=0.20,
+        rack=rack,
+    )
+    plan_a = planner.plan_swap_order()
+    plan_b = plan_mesh_swap_order(
+        mesh.vertices,
+        mesh.faces,
+        face_slots,
+        flush_res.matrix_mm3,
+        layer_height_mm=0.20,
+    )
+    assert abs(plan_a.total_flush_mm3 - plan_b.total_flush_mm3) < 1e-6
+    assert plan_a.layer_orders == plan_b.layer_orders
+    assert plan_a.total_flush_mm3 < plan_a.naive_flush_mm3
+    assert plan_a.total_swaps < plan_a.naive_swaps
+
+    # Planner without rack or flush_matrix raises ValueError
+    bare_planner = SwapPlanner(mesh.vertices, mesh.faces, face_slots)
+    with pytest.raises(ValueError, match="flush_matrix_mm3"):
+        bare_planner.plan_swap_order()
+
+    # Single-slot rack produces valid (1,1) matrix and (2,) vector
+    single_rack = SpoolRack(name="Single", slots=[SpoolSlot(0, "White", "#FFFFFF")])
+    single_res = compute_rack_flush_volumes(single_rack)
+    assert single_res.matrix_mm3.shape == (1, 1)
+    assert single_res.matrix_mm3[0, 0] == 0.0
+    assert single_res.vector_mm3.shape == (2,)
+    assert np.all(single_res.vector_mm3 == 140.0)
