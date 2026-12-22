@@ -1,0 +1,52 @@
+{
+  "title": "AMSPaint",
+  "repo_slug": "amspaint",
+  "category": "3D / FDM STUDIO",
+  "meta_right": "v1.4.0 · PYTHON / CUDA · MIT",
+  "tagline": "Offline multi-color 3D mesh auto-painter for Bambu Studio and OrcaSlicer with native AMS 3MF export.",
+  "schematic": "cad",
+  "status": "ok",
+  "metrics": [
+    ["AMS CAPACITY", "4 to 16 AMS slots"],
+    ["FILAMENT PRESETS", "62 Bambu / Generic"],
+    ["BENCHY SWAPS", "462 -> 233 (-50%)"],
+    ["PAINT MODES", "AI Clay + CPU Tex"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "STUDIO UI"},
+    {"label": "RELEASE V1.4.0"}
+  ],
+  "pipeline": [
+    {"title": "1. INGEST", "lines": ["STL / OBJ / 3MF / GLB", "Color-safe + proxy"]},
+    {"title": "2. RENDER", "lines": ["ModernGL 3.30 FBO", "16-view face-ID maps"]},
+    {"title": "3. PAINT", "lines": ["SAM 2.1 + Qwen3-VL", "or CPU Lab quantize"], "accent": true},
+    {"title": "4. OPTIMIZE", "lines": ["CIELAB flush matrix", "Held-Karp layer TSP"]},
+    {"title": "5. EXPORT", "lines": ["Bambu / Orca .3mf", "paint_color + project"]}
+  ],
+  "telemetry_chart": {
+    "subtitle": "3DBENCHY / LOCAL MODEL WEIGHTS",
+    "rows": [
+      {"label": "Raw Benchy swaps", "pct": 1.0, "value": "462 swaps", "tone": "neutral"},
+      {"label": "Optimized Benchy swaps", "pct": 0.504, "value": "233 swaps (-50%)", "tone": "forest"},
+      {"label": "SAM 2.1 Hiera Large", "pct": 0.86, "value": "856.3 MB (ungated)", "tone": "accent"},
+      {"label": "SigLIP Base 384", "pct": 0.78, "value": "779.2 MB (ungated)", "tone": "neutral"}
+    ]
+  },
+  "demo": {
+    "title": "amspaint · powershell",
+    "lines": [
+      {"kind": "cmd", "text": "amspaint paint examples\\3dbenchy.stl --engine auto --out 3dbenchy_painted.3mf"},
+      {"kind": "dim", "text": "[render] 16 Fibonacci views (ModernGL 3.30, face-ID RGBA8)"},
+      {"kind": "dim", "text": "[vlm] Qwen3-VL Set-of-Mark sheet -> 4 bays assigned (symmetry=on)"},
+      {"kind": "out", "text": "Summary: [ai] 462 -> 233 swaps (-50.0% purge waste) | 104.8 g flush | -2h 25m"},
+      {"kind": "ok", "text": "Saved 3MF: 3dbenchy_painted.3mf"},
+      {"kind": "cmd", "text": "amspaint inspect-3mf 3dbenchy_painted.3mf"},
+      {"kind": "ok", "text": "3MF: 3dbenchy_painted.3mf | Bambu schema: True | 44,999 tris | 233 swaps"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "pypi": "amspaint"
+  }
+}
