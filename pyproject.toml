@@ -67,6 +67,7 @@ vase = [
 [project.urls]
 Homepage = "https://github.com/Booyaka101/amspaint"
 Repository = "https://github.com/Booyaka101/amspaint"
+Sponsor = "https://github.com/sponsors/Booyaka101"
 
 [project.scripts]
 amspaint = "amspaint.cli:main"
