@@ -243,6 +243,10 @@ Limitations:
 
 </details>
 
+## Support
+
+If amspaint saves you time, you can support ongoing maintenance on [GitHub Sponsors](https://github.com/sponsors/Booyaka101).
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).
