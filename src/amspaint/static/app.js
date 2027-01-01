@@ -1243,8 +1243,9 @@ function renderFlushMatrixFromSummary(summary) {
   state.flushIsOverride = isOverride;
   syncFlushMetricButtons(metric);
 
-  if (el.sliderFlushMultiplier) {
-    el.sliderFlushMultiplier.value = mult.toFixed(2);
+  if (el.sliderFlushMultiplier && document.activeElement !== el.sliderFlushMultiplier) {
+    const clamped = Math.max(0.3, Math.min(1.5, mult));
+    el.sliderFlushMultiplier.value = clamped.toFixed(2);
     syncRangeProgress(el.sliderFlushMultiplier);
   }
   if (el.flushMultiplierVal) {
