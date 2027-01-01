@@ -15,6 +15,7 @@ from .swap_planner import (
     merge_small_islands,
     optimize_layer_swap_order,
     plan_mesh_swap_order,
+    validate_flush_matrix_for_slots,
 )
 
 __all__ = [
@@ -32,4 +33,5 @@ __all__ = [
     "merge_small_islands",
     "optimize_layer_swap_order",
     "plan_mesh_swap_order",
+    "validate_flush_matrix_for_slots",
 ]

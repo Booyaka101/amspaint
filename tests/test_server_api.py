@@ -31,6 +31,7 @@ def _fake_execute_paint_pipeline(
     slider=0.5,
     flush_grams_per_swap=0.45,
     matcher_backend="auto",
+    lifter_backend="auto",
     style_prompt="",
     auto_symmetry=True,
     existing_segmentation=None,
@@ -113,9 +114,17 @@ def test_server_full_workflow_and_endpoints(tmp_path: Path, monkeypatch) -> None
     assert 'id="painter-engine-group"' in root_resp.text
     assert 'id="btn-recolorize"' in root_resp.text
     assert 'id="parts-list"' in root_resp.text
+    assert 'id="lifter-backend-select"' in root_resp.text
+    assert 'id="flush-matrix-section"' in root_resp.text
+    assert 'id="slider-flush-multiplier"' in root_resp.text
+    assert 'id="flush-metric-group"' in root_resp.text
+    assert 'id="flush-matrix-grid"' in root_resp.text
     health = client.get("/api/health").json()
     assert "python_version" in health
     assert "vlm_ready" in health
+    assert "available_lifters" in health
+    assert set(health["available_lifters"].keys()) == {"sam2", "partfield", "p3sam"}
+    assert all(isinstance(v, bool) for v in health["available_lifters"].values())
     assert "models" in health
     assert any("Qwen3-VL" in m["repo_id"] for m in health["models"])
 
@@ -404,6 +413,7 @@ def test_texture_mode_api_and_validation(tmp_path: Path, monkeypatch) -> None:
         captured.append(
             {
                 "matcher_backend": kwargs.get("matcher_backend"),
+                "lifter_backend": kwargs.get("lifter_backend"),
                 "style_prompt": kwargs.get("style_prompt"),
                 "auto_symmetry": kwargs.get("auto_symmetry"),
                 "reused_seg": kwargs.get("existing_segmentation") is not None,
@@ -414,16 +424,28 @@ def test_texture_mode_api_and_validation(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(server_mod, "execute_paint_pipeline", _capturing_fake)
     p1 = client.post(
         f"/api/session/{plain_sid}/paint",
-        json={"mode": "ai", "matcher_backend": "auto", "style_prompt": "  sleek matte  ", "auto_symmetry": True},
+        json={
+            "mode": "ai",
+            "matcher_backend": "auto",
+            "lifter_backend": "partfield",
+            "style_prompt": "  sleek matte  ",
+            "auto_symmetry": True,
+            "flush_multiplier": 0.75,
+            "flush_metric": "cie76",
+        },
     )
     assert p1.status_code == 200
     assert _wait_job(client, p1.json()["job_id"])["status"] == "done"
     assert captured[-1] == {
         "matcher_backend": "auto",
+        "lifter_backend": "partfield",
         "style_prompt": "sleek matte",
         "auto_symmetry": True,
         "reused_seg": False,
     }
+    p1_state = client.get(f"/api/session/{plain_sid}/state").json()
+    assert p1_state["optimize_params"]["flush_multiplier"] == 0.75
+    assert p1_state["optimize_params"]["flush_metric"] == "cie76"
 
     p2 = client.post(
         f"/api/session/{plain_sid}/paint",
@@ -442,3 +464,149 @@ def test_texture_mode_api_and_validation(tmp_path: Path, monkeypatch) -> None:
     reg_map = {r["region_id"]: r["assigned_slot"] for r in ov_sym.json()["regions"]}
     assert reg_map[0] == 2
     assert reg_map[1] == 2
+
+
+def test_painted_3mf_upload_and_flush_matrix_api(tmp_path: Path) -> None:
+    import json
+    import zipfile
+
+    from amspaint.export.bambu_3mf import export_bambu_3mf
+    from amspaint.optimize.swap_planner import FlushVolumeConfig, compute_rack_flush_volumes
+    from amspaint.presets.spools import parse_spools_spec
+
+    app = server_mod.create_app(examples_dir=EXAMPLES_DIR, racks_path=tmp_path / "racks.json")
+    client = TestClient(app)
+
+    mesh = trimesh.creation.icosphere(subdivisions=2, radius=15.0)
+    face_slots = (np.arange(len(mesh.faces), dtype=np.int32) % 4)
+    src_rack = parse_spools_spec("#000000:black:PLA;#FFFFFF:white:PLA;#C12E1F:red:PLA;#0056B8:blue:PLA")
+    custom_mat = np.array(
+        [
+            [0.0, 640.0, 260.0, 210.0],
+            [170.0, 0.0, 180.0, 190.0],
+            [200.0, 510.0, 0.0, 240.0],
+            [195.0, 480.0, 250.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    painted_path = tmp_path / "painted_src.3mf"
+    export_bambu_3mf(
+        painted_path,
+        mesh.vertices,
+        mesh.faces,
+        face_slots,
+        rack=src_rack,
+        model_name="painted_ico",
+        flush_matrix_mm3=custom_mat,
+    )
+
+    # Upload painted .3mf alongside a conflicting ambient rack_json (mimicking Studio UI)
+    conflicting_rack = default_rack(4, name="Wrong Rack").to_dict()
+    up_res = client.post(
+        "/api/mesh/upload",
+        files={"file": ("painted_src.3mf", painted_path.read_bytes(), "application/octet-stream")},
+        data={"rack_json": json.dumps(conflicting_rack)},
+    )
+    assert up_res.status_code == 200
+    st = up_res.json()
+    sid = st["session_id"]
+    assert st["has_painted"] is True
+    assert [s["color_hex"] for s in st["rack"]["slots"]] == [s.color_hex for s in src_rack.slots]
+    summary = st["swap_summary"]
+    for key in (
+        "asymmetric_purge_mm3",
+        "asymmetric_purge_grams",
+        "flush_multiplier",
+        "flush_metric",
+        "flush_matrix",
+        "flush_is_override",
+        "swap_plan",
+    ):
+        assert key in summary
+    assert summary["flush_is_override"] is True
+    np.testing.assert_allclose(summary["flush_matrix"], custom_mat, atol=1e-5)
+
+    # Binary face_slots match the imported painted .3mf 1:1
+    fs_resp = client.get(f"/api/session/{sid}/face_slots")
+    n = int(np.frombuffer(fs_resp.content[:8], dtype=np.int32)[0])
+    loaded_slots = np.frombuffer(fs_resp.content[8 : 8 + n * 4], dtype=np.int32)
+    np.testing.assert_array_equal(loaded_slots, face_slots)
+
+    # GET flush_matrix returns imported matrix
+    fm_get = client.get(f"/api/session/{sid}/flush_matrix")
+    assert fm_get.status_code == 200
+    assert fm_get.json()["is_override"] is True
+    np.testing.assert_allclose(fm_get.json()["matrix_mm3"], custom_mat, atol=1e-5)
+
+    # Invalid flush matrices must return HTTP 400
+    bad_diag = custom_mat.copy()
+    bad_diag[1, 1] = 15.0
+    for bad_payload in (
+        {"matrix": [[0.0, 100.0], [100.0, 0.0]]},
+        {"matrix": [0.0, 100.0, 100.0, 0.0]},
+        {"matrix": [[0.0, 100.0], [100.0]]},
+        {"matrix": bad_diag.tolist()},
+        {"matrix": [[0.0, -5.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0]]},
+        {"matrix": "not-a-matrix"},
+    ):
+        assert client.post(f"/api/session/{sid}/flush_matrix", json=bad_payload).status_code == 400
+
+    # Multiplier scaling recomputes from rack and lowers purge volume
+    fm_100 = client.post(
+        f"/api/session/{sid}/flush_matrix",
+        json={"reset_override": True, "multiplier": 1.0, "metric": "ciede2000"},
+    )
+    assert fm_100.status_code == 200
+    assert fm_100.json()["is_override"] is False
+    fm_070 = client.post(
+        f"/api/session/{sid}/flush_matrix",
+        json={"multiplier": 0.70},
+    )
+    assert fm_070.status_code == 200
+    assert fm_070.json()["flush_multiplier"] == 0.70
+    assert fm_070.json()["asymmetric_purge_mm3"] < fm_100.json()["asymmetric_purge_mm3"]
+
+    # Optimize without flush params preserves 0.70x multiplier
+    opt_res = client.post(
+        f"/api/session/{sid}/optimize",
+        json={"slider": 0.15, "min_faces": 0, "min_area_mm2": 0.0, "layer_height_mm": 0.20},
+    )
+    assert opt_res.status_code == 200
+    assert opt_res.json()["swap_summary"]["flush_multiplier"] == 0.70
+
+    # Metric toggle switches matrix values
+    fm_cie76 = client.post(f"/api/session/{sid}/flush_matrix", json={"metric": "cie76"})
+    assert fm_cie76.status_code == 200
+    assert fm_cie76.json()["flush_metric"] == "cie76"
+
+    # Export .3mf carries the exact active scaled matrix & vector
+    expected_res = compute_rack_flush_volumes(
+        src_rack, config=FlushVolumeConfig(metric="cie76", global_multiplier=0.70)
+    )
+    exp_resp = client.get(f"/api/session/{sid}/export.3mf")
+    assert exp_resp.status_code == 200
+    exp_path = tmp_path / "exported_070.3mf"
+    exp_path.write_bytes(exp_resp.content)
+    parsed_exp = read_bambu_3mf(exp_path, strict=True)
+    assert parsed_exp.flush_volumes_matrix is not None
+    np.testing.assert_allclose(parsed_exp.flush_volumes_matrix, expected_res.matrix_mm3, atol=1e-5)
+    assert parsed_exp.flush_volumes_vector is not None
+    np.testing.assert_allclose(parsed_exp.flush_volumes_vector, expected_res.vector_mm3, atol=1e-5)
+
+    # Shrinking rack below max face_slot does not crash swap_summary or flush_matrix
+    small_rack = {"name": "Two", "slots": src_rack.to_dict()["slots"][:2]}
+    assert client.post(f"/api/session/{sid}/rack", json=small_rack).status_code == 200
+    fm_small = client.get(f"/api/session/{sid}/flush_matrix")
+    assert fm_small.status_code == 200
+    assert len(fm_small.json()["matrix_mm3"]) == 2
+
+    # Unpainted .3mf falls through cleanly with has_painted=False
+    unpainted_path = tmp_path / "unpainted.3mf"
+    mesh.export(unpainted_path)
+    assert zipfile.is_zipfile(unpainted_path)
+    unp_res = client.post(
+        "/api/mesh/upload",
+        files={"file": ("unpainted.3mf", unpainted_path.read_bytes(), "application/octet-stream")},
+    )
+    assert unp_res.status_code == 200
+    assert unp_res.json()["has_painted"] is False
