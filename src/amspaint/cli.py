@@ -20,6 +20,43 @@ app = typer.Typer(
 )
 
 
+def _validate_choice(value: str, allowed: tuple[str, ...], flag: str) -> str:
+    norm = value.strip().lower()
+    if norm not in allowed:
+        typer.secho(
+            f"Invalid {flag} {value!r}; expected one of: {', '.join(allowed)}.",
+            fg=typer.colors.RED,
+            err=True,
+        )
+        raise typer.Exit(1)
+    return norm
+
+
+def _format_flush_matrix_lines(
+    mat: np.ndarray,
+    ams_labels: list[str],
+    source_label: str,
+) -> list[str]:
+    n = int(mat.shape[0])
+    if n > 1:
+        off_diag = mat[~np.eye(n, dtype=bool)]
+        summary = (
+            f"Flush Matrix ({source_label}, {n}x{n}): "
+            f"min={float(off_diag.min()):.1f} mm^3 | "
+            f"max={float(off_diag.max()):.1f} mm^3 | "
+            f"mean={float(off_diag.mean()):.1f} mm^3"
+        )
+    else:
+        summary = f"Flush Matrix ({source_label}, 1x1): [0]"
+    lines = [summary]
+    if n <= 8:
+        for i in range(n):
+            lbl = ams_labels[i] if i < len(ams_labels) else f"S{i + 1}"
+            row_str = ", ".join(f"{float(v):.0f}" for v in mat[i].tolist())
+            lines.append(f"  {lbl} -> [{row_str}] mm^3")
+    return lines
+
+
 def _version_callback(value: bool) -> None:
     if value:
         typer.echo(f"amspaint {__version__}")
@@ -93,6 +130,10 @@ def doctor(
                     f"  [cached]  {repo_id} ({updated['disk_human']}, ungated)"
                 )
 
+    lifters = info.get("available_lifters") or {}
+    if lifters:
+        parts = [f"{name}={'yes' if ready else 'no'}" for name, ready in lifters.items()]
+        typer.echo(f"Lifters:  {', '.join(parts)}")
     typer.echo("Slicers & Companion Tools:")
     slicers = info["slicers"]
     if not slicers:
@@ -183,6 +224,15 @@ def paint(
     engine: str = typer.Option(
         "auto", "--engine", help="Semantic painter engine: auto, qwen_vl, or siglip."
     ),
+    lifter: str = typer.Option(
+        "auto", "--lifter", help="3D segmentation lifter backend: auto, sam2, partfield, or p3sam."
+    ),
+    flush_multiplier: float = typer.Option(
+        1.0, "--flush-multiplier", min=0.0, max=5.0, help="Global asymmetric flush matrix multiplier."
+    ),
+    flush_metric: str = typer.Option(
+        "ciede2000", "--flush-metric", help="Color distance metric for flush matrix: ciede2000 or cie76."
+    ),
     style: str = typer.Option(
         "", "--style", help="Optional overall painting style hint for Qwen3-VL."
     ),
@@ -198,26 +248,14 @@ def paint(
         typer.secho(f"Input mesh not found: {input_mesh}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
-    mode_norm = mode.strip().lower()
-    if mode_norm not in ("auto", "ai", "texture"):
-        typer.secho(
-            f"Invalid --mode {mode!r}; expected one of: auto, ai, texture.",
-            fg=typer.colors.RED,
-            err=True,
-        )
-        raise typer.Exit(1)
-
-    engine_norm = engine.strip().lower()
-    if engine_norm not in ("auto", "qwen_vl", "siglip"):
-        typer.secho(
-            f"Invalid --engine {engine!r}; expected one of: auto, qwen_vl, siglip.",
-            fg=typer.colors.RED,
-            err=True,
-        )
-        raise typer.Exit(1)
+    mode_norm = _validate_choice(mode, ("auto", "ai", "texture"), "--mode")
+    engine_norm = _validate_choice(engine, ("auto", "qwen_vl", "siglip"), "--engine")
+    lifter_norm = _validate_choice(lifter, ("auto", "sam2", "partfield", "p3sam"), "--lifter")
+    flush_metric_norm = _validate_choice(flush_metric, ("ciede2000", "cie76"), "--flush-metric")
 
     from amspaint.export.bambu_3mf import export_bambu_3mf
     from amspaint.mesh.loader import MeshLoadError, load_and_prepare_mesh
+    from amspaint.optimize.swap_planner import FlushVolumeConfig, compute_rack_flush_volumes
     from amspaint.presets.spools import default_rack, parse_spools_spec
     from amspaint.server import (
         execute_paint_pipeline,
@@ -274,6 +312,7 @@ def paint(
                 min_area_mm2=min_island_area,
                 slider=slider,
                 matcher_backend=engine_norm,  # type: ignore[arg-type]
+                lifter_backend=lifter_norm,  # type: ignore[arg-type]
                 style_prompt=style,
                 auto_symmetry=symmetry,
                 progress_cb=_on_progress,
@@ -281,6 +320,16 @@ def paint(
 
         out_bundle = res.bundle
         out_rack = res.rack or rack
+        flush_cfg = FlushVolumeConfig(
+            metric=flush_metric_norm,  # type: ignore[arg-type]
+            global_multiplier=flush_multiplier,
+        )
+        flush_res = compute_rack_flush_volumes(out_rack, config=flush_cfg)
+        swap_plan = res.planner.plan_swap_order(
+            flush_matrix_mm3=flush_res.matrix_mm3,
+            face_slots=res.optimization.updated_face_slots,
+            flush_config=flush_cfg,
+        )
         export_bambu_3mf(
             out_path,
             vertices=np.asarray(out_bundle.full_mesh.vertices, dtype=np.float64),
@@ -288,6 +337,9 @@ def paint(
             face_slots=res.optimization.updated_face_slots,
             rack=out_rack,
             model_name=input_mesh.stem,
+            flush_matrix_mm3=flush_res.matrix_mm3,
+            flush_vector_mm3=flush_res.vector_mm3,
+            flush_config=flush_cfg,
         )
     except (MeshLoadError, ValueError, RuntimeError) as exc:
         typer.secho(f"Auto-paint failed: {exc}", fg=typer.colors.RED, err=True)
@@ -302,13 +354,16 @@ def paint(
     obj_name = getattr(res.match_result, "object_name", "")
     obj_label = f" | object={obj_name}" if obj_name else ""
     backend_used = getattr(res.match_result, "backend_used", resolved_mode)
+    lifter_label = f" | lifter={lifter_norm}" if resolved_mode == "ai" else ""
     typer.echo(
         f"Summary: [{resolved_mode}] {face_note}{opt.before_swaps} -> {opt.after_swaps} swaps "
         f"(-{opt.pct_saved:.1f}% purge waste) | "
         f"purge saved {opt.purge_grams_saved:.2f} g | "
+        f"Held-Karp {swap_plan.total_flush_mm3:.1f} mm^3 ({swap_plan.total_flush_grams:.2f} g "
+        f"at {flush_multiplier:.2f}x {flush_metric_norm.upper()}) | "
         f"merged {opt.merged_island_count} islands | "
         f"{len(res.match_result.active_slots)}/{len(out_rack.slots)} spools active | "
-        f"engine={backend_used}{obj_label} | {res.elapsed_s:.2f}s"
+        f"engine={backend_used}{lifter_label}{obj_label} | {res.elapsed_s:.2f}s"
     )
     typer.echo(f"Saved 3MF: {out_path}")
 
@@ -323,20 +378,158 @@ def paint(
         typer.echo(f"Saved Preview: {preview_path}")
 
 
+@app.command("optimize-3mf")
+def optimize_3mf(
+    input_3mf: Path = typer.Argument(
+        ..., help="Painted Bambu Studio / OrcaSlicer .3mf file to optimize."
+    ),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        "-o",
+        help="Output optimized .3mf path (defaults to <stem>_optimized.3mf).",
+    ),
+    slider: float = typer.Option(
+        0.15, "--slider", min=0.0, max=1.0, help="Purge vs detail cleanup aggressiveness (0..1)."
+    ),
+    min_island_faces: int = typer.Option(
+        12, "--min-island-faces", min=0, help="Minimum triangle count per color island."
+    ),
+    min_island_area: float = typer.Option(
+        4.0, "--min-island-area", min=0.0, help="Minimum surface area (mm^2) per color island."
+    ),
+    layer_height: float = typer.Option(
+        0.20, "--layer-height", min=0.04, max=1.0, help="Slice layer height in mm."
+    ),
+    flush_multiplier: float = typer.Option(
+        1.0, "--flush-multiplier", min=0.0, max=5.0, help="Global asymmetric flush matrix multiplier."
+    ),
+    flush_metric: str = typer.Option(
+        "ciede2000", "--flush-metric", help="Color distance metric for flush matrix: ciede2000 or cie76."
+    ),
+) -> None:
+    """Import a painted .3mf, merge micro-islands, tune flush matrix, and write an optimized .3mf."""
+    if not input_3mf.exists():
+        typer.secho(f"3MF file not found: {input_3mf}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+    flush_metric_norm = _validate_choice(flush_metric, ("ciede2000", "cie76"), "--flush-metric")
+
+    from amspaint.export.bambu_3mf import export_bambu_3mf, read_bambu_3mf
+    from amspaint.optimize.swap_planner import (
+        FlushVolumeConfig,
+        SwapPlanner,
+        compute_rack_flush_volumes,
+    )
+
+    try:
+        data = read_bambu_3mf(input_3mf, strict=False)
+        if len(data.faces) == 0 or len(data.vertices) == 0:
+            raise ValueError("3MF archive contains no mesh triangles.")
+        if int(data.face_slots.max()) >= 16:
+            raise ValueError("Bambu AMS optimization supports up to 16 slots (0..15).")
+        flush_cfg = FlushVolumeConfig(
+            metric=flush_metric_norm,  # type: ignore[arg-type]
+            global_multiplier=flush_multiplier,
+        )
+        flush_res = compute_rack_flush_volumes(data.rack, config=flush_cfg)
+        planner = SwapPlanner(
+            vertices=np.asarray(data.vertices, dtype=np.float64),
+            faces=np.asarray(data.faces, dtype=np.int64),
+            face_slots=data.face_slots,
+            layer_height_mm=layer_height,
+            flush_matrix_mm3=flush_res.matrix_mm3,
+            rack=data.rack,
+        )
+        before_plan = planner.plan_swap_order(
+            flush_matrix_mm3=flush_res.matrix_mm3,
+            face_slots=data.face_slots,
+            flush_config=flush_cfg,
+        )
+        opt = planner.merge_small_islands(
+            min_faces=min_island_faces,
+            min_area_mm2=min_island_area,
+            target_swaps_slider=slider,
+            face_slots=data.face_slots,
+        )
+        after_plan = planner.plan_swap_order(
+            flush_matrix_mm3=flush_res.matrix_mm3,
+            face_slots=opt.updated_face_slots,
+            flush_config=flush_cfg,
+        )
+        out_path = out or input_3mf.with_name(f"{input_3mf.stem}_optimized.3mf")
+        export_bambu_3mf(
+            out_path,
+            vertices=np.asarray(data.vertices, dtype=np.float64),
+            faces=np.asarray(data.faces, dtype=np.int64),
+            face_slots=opt.updated_face_slots,
+            rack=data.rack,
+            model_name=data.model_name,
+            flush_matrix_mm3=flush_res.matrix_mm3,
+            flush_vector_mm3=flush_res.vector_mm3,
+            flush_config=flush_cfg,
+        )
+    except Exception as exc:
+        typer.secho(f"Optimize 3MF failed: {exc}", fg=typer.colors.RED, err=True)
+        raise typer.Exit(1)
+
+    purge_saved_mm3 = max(0.0, before_plan.total_flush_mm3 - after_plan.total_flush_mm3)
+    purge_saved_g = max(0.0, before_plan.total_flush_grams - after_plan.total_flush_grams)
+    metric_label = flush_metric_norm.upper()
+    typer.echo(
+        f"Loaded painted 3MF ({len(data.rack.slots)} spools, {len(data.faces):,} faces)"
+    )
+    typer.echo(
+        f"Swaps ({layer_height:.2f} mm): {opt.before_swaps} -> {opt.after_swaps} "
+        f"(-{opt.pct_saved:.1f}% swaps | merged {opt.merged_island_count} islands)"
+    )
+    typer.echo(
+        f"Held-Karp Purge ({flush_multiplier:.2f}x {metric_label}): "
+        f"{before_plan.total_flush_mm3:.1f} mm^3 ({before_plan.total_flush_grams:.2f} g) -> "
+        f"{after_plan.total_flush_mm3:.1f} mm^3 ({after_plan.total_flush_grams:.2f} g) | "
+        f"saved {purge_saved_mm3:.1f} mm^3 ({purge_saved_g:.2f} g) | "
+        f"TSP vs naive saved {after_plan.flush_saved_mm3:.1f} mm^3 ({after_plan.flush_pct_saved:.1f}%)"
+    )
+    for line in _format_flush_matrix_lines(
+        flush_res.matrix_mm3,
+        [s.ams_label for s in data.rack.slots],
+        f"{flush_multiplier:.2f}x {metric_label}",
+    ):
+        typer.echo(line)
+    typer.echo(f"Saved 3MF: {out_path}")
+
+
 @app.command("inspect-3mf")
 def inspect_3mf(
     file_3mf: Path = typer.Argument(..., help="Bambu Studio / OrcaSlicer .3mf file to inspect."),
     layer_height: float = typer.Option(
         0.20, "--layer-height", min=0.04, max=1.0, help="Layer height (mm) for swap estimate."
     ),
+    flush_multiplier: float | None = typer.Option(
+        None, "--flush-multiplier", min=0.0, max=5.0, help="Override global flush matrix multiplier."
+    ),
+    flush_metric: str | None = typer.Option(
+        None, "--flush-metric", help="Override flush matrix metric: ciede2000 or cie76."
+    ),
 ) -> None:
-    """Decode and summarize spools, painted triangle counts, and Z-layer swap estimates."""
+    """Decode and summarize spools, painted triangle counts, flush matrix, and Z-layer swap estimates."""
     if not file_3mf.exists():
         typer.secho(f"3MF file not found: {file_3mf}", fg=typer.colors.RED, err=True)
         raise typer.Exit(1)
 
+    eff_metric = (
+        _validate_choice(flush_metric, ("ciede2000", "cie76"), "--flush-metric")
+        if flush_metric is not None
+        else "ciede2000"
+    )
+    eff_mult = 1.0 if flush_multiplier is None else float(flush_multiplier)
+
     from amspaint.export.bambu_3mf import read_bambu_3mf
-    from amspaint.optimize.swap_planner import SwapPlanner
+    from amspaint.optimize.swap_planner import (
+        FlushVolumeConfig,
+        SwapPlanner,
+        compute_rack_flush_volumes,
+    )
 
     try:
         data = read_bambu_3mf(file_3mf, strict=True)
@@ -352,6 +545,29 @@ def inspect_3mf(
         layer_height_mm=layer_height,
     )
     stats = planner.analyze()
+    flush_cfg = FlushVolumeConfig(
+        metric=eff_metric,  # type: ignore[arg-type]
+        global_multiplier=eff_mult,
+    )
+    use_embedded = (
+        flush_multiplier is None
+        and flush_metric is None
+        and data.flush_volumes_matrix is not None
+        and data.flush_volumes_matrix.shape == (len(data.rack.slots), len(data.rack.slots))
+    )
+    if use_embedded:
+        assert data.flush_volumes_matrix is not None
+        active_mat = data.flush_volumes_matrix
+        mat_source = "embedded"
+    else:
+        active_mat = compute_rack_flush_volumes(data.rack, config=flush_cfg).matrix_mm3
+        mat_source = f"computed {eff_mult:.2f}x {eff_metric.upper()}"
+
+    plan = planner.plan_swap_order(
+        flush_matrix_mm3=active_mat,
+        face_slots=data.face_slots,
+        flush_config=flush_cfg,
+    )
 
     typer.echo(
         f"3MF: {file_3mf.name} | Model: {data.model_name} | "
@@ -377,6 +593,17 @@ def inspect_3mf(
         f"Swap Estimate ({layer_height:.2f} mm): {stats.total_swaps} swaps across "
         f"{stats.swap_affected_layers}/{stats.total_layers} layers | "
         f"~{stats.estimated_purge_grams:.2f} g flush"
+    )
+    for line in _format_flush_matrix_lines(
+        active_mat,
+        [s.ams_label for s in data.rack.slots],
+        mat_source,
+    ):
+        typer.echo(line)
+    typer.echo(
+        f"Held-Karp Purge ({layer_height:.2f} mm): {plan.total_flush_mm3:.1f} mm^3 "
+        f"({plan.total_flush_grams:.2f} g) | naive {plan.naive_flush_mm3:.1f} mm^3 | "
+        f"saved {plan.flush_saved_mm3:.1f} mm^3 ({plan.flush_pct_saved:.1f}%)"
     )
 
 

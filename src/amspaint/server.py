@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import importlib.util
 import io
 import json
 import math
@@ -29,7 +30,7 @@ from PIL import Image
 from pydantic import BaseModel, Field
 
 from amspaint import DEFAULT_HF_HOME, __version__, ensure_hf_home
-from amspaint.export.bambu_3mf import export_bambu_3mf
+from amspaint.export.bambu_3mf import Bambu3MFData, export_bambu_3mf, read_bambu_3mf
 from amspaint.export.project_io import AmspaintProject
 from amspaint.mesh.loader import (
     MeshBundle,
@@ -38,7 +39,16 @@ from amspaint.mesh.loader import (
     emit_progress,
     load_and_prepare_mesh,
 )
-from amspaint.optimize.swap_planner import OptimizationResult, SwapPlanner, SwapStats
+from amspaint.optimize.swap_planner import (
+    FlushVolumeConfig,
+    LayerSwapPlan,
+    OptimizationResult,
+    SwapPlanner,
+    SwapStats,
+    _flush_vector_from_matrix,
+    compute_rack_flush_volumes,
+    validate_flush_matrix_for_slots,
+)
 from amspaint.presets.spools import (
     FILAMENT_PRESETS,
     SpoolRack,
@@ -68,9 +78,25 @@ MAX_JOBS = 24
 ProgressCallback = Callable[[str, float, str], None]
 
 
-# ---------------------------------------------------------------------------
-# Environment / Doctor / Slicer Discovery Helpers (shared with CLI)
-# ---------------------------------------------------------------------------
+FlushMetric = Literal["ciede2000", "cie76"]
+LifterChoice = Literal["auto", "sam2", "partfield", "p3sam"]
+
+
+def _probe_optional_lifter(package_name: str, env_var: str) -> bool:
+    """Probe optional 3D part-field runtime and checkpoint without importing torch."""
+    if importlib.util.find_spec(package_name) is None:
+        return False
+    raw_ckpt = os.environ.get(env_var)
+    return bool(raw_ckpt and Path(raw_ckpt).exists())
+
+
+def _is_painted_bambu_3mf(data: Bambu3MFData) -> bool:
+    """Return True when a parsed Bambu/Orca .3mf carries painted slot assignments."""
+    if not data.is_bambu_3mf or len(data.faces) == 0 or len(data.vertices) == 0:
+        return False
+    if int(data.face_slots.max()) >= len(data.rack.slots):
+        return False
+    return data.painted_face_count > 0 or len(np.unique(data.face_slots)) > 1
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -248,6 +274,15 @@ def inspect_environment() -> dict[str, Any]:
     except Exception:
         vlm_ready = False
 
+    available_lifters = {
+        "sam2": bool(
+            torch_version != "not installed"
+            and importlib.util.find_spec("transformers") is not None
+        ),
+        "partfield": _probe_optional_lifter("partfield", "AMSPAINT_PARTFIELD_CKPT"),
+        "p3sam": _probe_optional_lifter("p3sam", "AMSPAINT_P3SAM_CKPT"),
+    }
+
     return {
         "version": __version__,
         "python_version": sys.version.split()[0],
@@ -264,6 +299,7 @@ def inspect_environment() -> dict[str, Any]:
         "hf_home": str(hf_home),
         "default_hf_home_exists": DEFAULT_HF_HOME.exists(),
         "vlm_ready": vlm_ready,
+        "available_lifters": available_lifters,
         "models": [sam_cache, vlm_cache, siglip_cache],
         "slicers": slicers,
     }
@@ -764,6 +800,9 @@ class StudioSession:
     min_area_mm2: float = 4.0
     slider: float = 0.15
     flush_grams_per_swap: float = 0.45
+    flush_multiplier: float = 1.0
+    flush_metric: FlushMetric = "ciede2000"
+    flush_matrix_override: np.ndarray | None = None
     regions: list[dict[str, Any]] = field(default_factory=list)
     region_scores: dict[int, dict[int, float]] = field(default_factory=dict)
     region_slots: dict[int, int] = field(default_factory=dict)
@@ -826,13 +865,61 @@ class StudioSession:
             )
         return rows
 
+    def flush_config(self) -> FlushVolumeConfig:
+        """Return active asymmetric CIELAB flush configuration."""
+        return FlushVolumeConfig(
+            metric=self.flush_metric,
+            global_multiplier=self.flush_multiplier,
+        )
+
+    def resolve_flush_matrix(self) -> tuple[np.ndarray, np.ndarray, FlushVolumeConfig, bool]:
+        """Return ``(matrix_mm3, vector_mm3, config, is_override)`` for the current rack."""
+        cfg = self.flush_config()
+        n_slots = len(self.rack.slots)
+        if (
+            self.flush_matrix_override is not None
+            and self.flush_matrix_override.shape == (n_slots, n_slots)
+        ):
+            mat = self.flush_matrix_override.copy()
+            vec = _flush_vector_from_matrix(mat, default_vector_mm3=cfg.default_vector_mm3)
+            return mat, vec, cfg, True
+        res = compute_rack_flush_volumes(self.rack, config=cfg)
+        return res.matrix_mm3, res.vector_mm3, cfg, False
+
+    def _plan_active_swaps(
+        self,
+        mat: np.ndarray,
+        cfg: FlushVolumeConfig,
+    ) -> LayerSwapPlan:
+        n_slots = len(self.rack.slots)
+        plan_slots = (
+            np.clip(self.face_slots, 0, n_slots - 1)
+            if len(self.face_slots) > 0 and n_slots > 0
+            else self.face_slots
+        )
+        return self.planner.plan_swap_order(
+            flush_matrix_mm3=mat,
+            face_slots=plan_slots,
+            flush_config=cfg,
+        )
+
     def swap_summary(self) -> dict[str, Any]:
         after = self.after_stats or self.planner.analyze(self.face_slots)
         before = self.before_stats or self.planner.analyze(self.raw_face_slots)
         summary = _build_swap_summary(
             before, after, self.merged_island_count, self.last_opt_ms
         )
+        mat, vec, cfg, is_override = self.resolve_flush_matrix()
+        plan = self._plan_active_swaps(mat, cfg)
         summary["spool_usage"] = self.spool_usage()
+        summary["asymmetric_purge_mm3"] = round(plan.total_flush_mm3, 2)
+        summary["asymmetric_purge_grams"] = round(plan.total_flush_grams, 3)
+        summary["flush_multiplier"] = round(self.flush_multiplier, 3)
+        summary["flush_metric"] = self.flush_metric
+        summary["flush_matrix"] = np.round(mat, 1).tolist()
+        summary["flush_vector"] = np.round(vec, 1).tolist()
+        summary["flush_is_override"] = is_override
+        summary["swap_plan"] = plan.to_dict()
         return summary
 
     def to_state_dict(self) -> dict[str, Any]:
@@ -840,6 +927,7 @@ class StudioSession:
         src_bundle = self.source_bundle or self.bundle
         has_tex = bool(src_bundle.color_source.has_color)
         color_kind = src_bundle.color_source.kind
+        swap_summary = self.swap_summary()
         return {
             "session_id": self.session_id,
             "mesh_name": self.mesh_name,
@@ -867,8 +955,11 @@ class StudioSession:
                 "min_area_mm2": self.min_area_mm2,
                 "slider": self.slider,
                 "flush_grams_per_swap": self.flush_grams_per_swap,
+                "flush_multiplier": self.flush_multiplier,
+                "flush_metric": self.flush_metric,
+                "flush_is_override": bool(swap_summary["flush_is_override"]),
             },
-            "swap_summary": self.swap_summary(),
+            "swap_summary": swap_summary,
             "regions": self.regions,
             "object_name": self.object_name,
             "painter_backend": self.painter_backend,
@@ -958,7 +1049,10 @@ class PaintRequest(BaseModel):
     min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
     slider: float = Field(0.15, ge=0.0, le=1.0)
     flush_grams_per_swap: float = Field(0.45, ge=0.0, le=10.0)
+    flush_multiplier: float = Field(1.0, ge=0.0, le=5.0)
+    flush_metric: FlushMetric = "ciede2000"
     matcher_backend: Literal["auto", "qwen_vl", "siglip"] = "auto"
+    lifter_backend: LifterChoice = "auto"
     style_prompt: str = Field("", max_length=500)
     auto_symmetry: bool = True
     recolorize_only: bool = False
@@ -975,7 +1069,16 @@ class OptimizeRequest(BaseModel):
     min_area_mm2: float = Field(4.0, ge=0.0, le=5000.0)
     layer_height_mm: float = Field(0.20, gt=0.02, le=1.0)
     flush_grams_per_swap: float = Field(0.45, ge=0.0, le=10.0)
+    flush_multiplier: float | None = Field(None, ge=0.0, le=5.0)
+    flush_metric: FlushMetric | None = None
     reset_overrides: bool = False
+
+
+class FlushMatrixRequest(BaseModel):
+    multiplier: float | None = Field(None, ge=0.0, le=5.0)
+    metric: FlushMetric | None = None
+    matrix: Any | None = None
+    reset_override: bool = False
 
 
 class OverrideRequest(BaseModel):
@@ -1122,6 +1225,54 @@ def _racks_store_path() -> Path:
     return Path.home() / ".amspaint" / "racks.json"
 
 
+def _apply_flush_params(
+    session: StudioSession,
+    *,
+    multiplier: float | None = None,
+    metric: FlushMetric | None = None,
+    matrix: Any | None = None,
+    reset_override: bool = False,
+) -> None:
+    if reset_override:
+        session.flush_matrix_override = None
+    if multiplier is not None:
+        new_mult = float(multiplier)
+        if matrix is None and abs(new_mult - session.flush_multiplier) > 1e-9:
+            session.flush_matrix_override = None
+        session.flush_multiplier = new_mult
+    if metric is not None:
+        if matrix is None and metric != session.flush_metric:
+            session.flush_matrix_override = None
+        session.flush_metric = metric
+    if matrix is not None:
+        validated = validate_flush_matrix_for_slots(matrix, len(session.rack.slots))
+        session.flush_matrix_override = validated
+    session.planner.flush_matrix_mm3 = session.flush_matrix_override
+
+
+def _build_flush_matrix_response(
+    session: StudioSession,
+    *,
+    include_swap_summary: bool = False,
+) -> dict[str, Any]:
+    summary = session.swap_summary()
+    payload: dict[str, Any] = {
+        "flush_multiplier": summary["flush_multiplier"],
+        "flush_metric": summary["flush_metric"],
+        "is_override": summary["flush_is_override"],
+        "colors_hex": [s.color_hex for s in session.rack.slots],
+        "ams_labels": [s.ams_label for s in session.rack.slots],
+        "matrix_mm3": summary["flush_matrix"],
+        "vector_mm3": summary["flush_vector"],
+        "asymmetric_purge_mm3": summary["asymmetric_purge_mm3"],
+        "asymmetric_purge_grams": summary["asymmetric_purge_grams"],
+        "swap_plan": summary["swap_plan"],
+    }
+    if include_swap_summary:
+        payload["swap_summary"] = summary
+    return payload
+
+
 def _create_session_from_bundle(
     *,
     sessions: _LRUStore,
@@ -1131,6 +1282,7 @@ def _create_session_from_bundle(
     face_slots: np.ndarray | None = None,
     raw_face_slots: np.ndarray | None = None,
     has_painted: bool = False,
+    flush_matrix_override: np.ndarray | None = None,
 ) -> StudioSession:
     n_faces = len(bundle.full_mesh.faces)
     init_slots = (
@@ -1147,6 +1299,7 @@ def _create_session_from_bundle(
         vertices=np.asarray(bundle.full_mesh.vertices, dtype=np.float64),
         faces=np.asarray(bundle.full_mesh.faces, dtype=np.int64),
         face_slots=init_slots,
+        flush_matrix_mm3=flush_matrix_override,
     )
     before = planner.analyze(init_raw)
     after = planner.analyze(init_slots)
@@ -1163,6 +1316,9 @@ def _create_session_from_bundle(
         source_bundle=bundle,
         paint_mode="texture" if bundle.color_source.has_color else "ai",
         has_painted=has_painted,
+        flush_matrix_override=(
+            flush_matrix_override.copy() if flush_matrix_override is not None else None
+        ),
         before_stats=before,
         after_stats=after,
     )
@@ -1260,6 +1416,47 @@ def create_app(
         with tempfile.TemporaryDirectory(prefix="amspaint_up_") as tmp:
             tmp_path = Path(tmp) / f"mesh{suffix}"
             tmp_path.write_bytes(data)
+
+            if suffix == ".3mf":
+                painted_data: Bambu3MFData | None = None
+                try:
+                    candidate = read_bambu_3mf(tmp_path, strict=False)
+                    if _is_painted_bambu_3mf(candidate):
+                        painted_data = candidate
+                except Exception:
+                    painted_data = None
+                if painted_data is not None:
+                    full_mesh = trimesh.Trimesh(
+                        vertices=np.asarray(painted_data.vertices, dtype=np.float64),
+                        faces=np.asarray(painted_data.faces, dtype=np.int64),
+                        process=False,
+                    )
+                    bundle = _build_bundle_from_trimesh(
+                        full_mesh,
+                        source_path=filename,
+                        file_format="3mf",
+                    )
+                    imported_matrix: np.ndarray | None = None
+                    if painted_data.flush_volumes_matrix is not None:
+                        try:
+                            imported_matrix = validate_flush_matrix_for_slots(
+                                painted_data.flush_volumes_matrix,
+                                len(painted_data.rack.slots),
+                            )
+                        except ValueError:
+                            imported_matrix = None
+                    session = _create_session_from_bundle(
+                        sessions=sessions,
+                        bundle=bundle,
+                        mesh_name=filename,
+                        rack=painted_data.rack,
+                        face_slots=painted_data.face_slots,
+                        raw_face_slots=painted_data.face_slots.copy(),
+                        has_painted=True,
+                        flush_matrix_override=imported_matrix,
+                    )
+                    return session.to_state_dict()
+
             try:
                 bundle = load_and_prepare_mesh(tmp_path)
             except MeshLoadError as exc:
@@ -1350,6 +1547,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
         with session.lock:
             session.rack = rack
+            session.flush_matrix_override = None
+            session.planner.flush_matrix_mm3 = None
             return {"rack": rack.to_dict()}
 
     @app.post("/api/session/{session_id}/auto_spools")
@@ -1371,6 +1570,8 @@ def create_app(
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
             session.rack = picked
+            session.flush_matrix_override = None
+            session.planner.flush_matrix_mm3 = None
             return {
                 "rack": picked.to_dict(),
                 "color_source_kind": src_bundle.color_source.kind,
@@ -1380,11 +1581,22 @@ def create_app(
     def api_start_paint(session_id: str, req: PaintRequest) -> dict[str, Any]:
         session = _require_session(session_id)
         with session.lock:
+            prev_rack_sig = [
+                (s.color_hex, s.filament_type, s.flush_multiplier)
+                for s in session.rack.slots
+            ]
             if req.rack:
                 try:
                     session.rack = SpoolRack.from_dict(req.rack)
                 except Exception as exc:
                     raise HTTPException(status_code=400, detail=f"Invalid rack: {exc}") from exc
+                new_rack_sig = [
+                    (s.color_hex, s.filament_type, s.flush_multiplier)
+                    for s in session.rack.slots
+                ]
+                if new_rack_sig != prev_rack_sig:
+                    session.flush_matrix_override = None
+                    session.planner.flush_matrix_mm3 = None
             rack_snapshot = session.rack
             src_bundle = session.source_bundle or session.bundle
             has_cached_seg = (
@@ -1480,6 +1692,7 @@ def create_app(
                         slider=req.slider,
                         flush_grams_per_swap=req.flush_grams_per_swap,
                         matcher_backend=req.matcher_backend,
+                        lifter_backend=req.lifter_backend,
                         style_prompt=req.style_prompt.strip(),
                         auto_symmetry=req.auto_symmetry,
                         existing_segmentation=existing_seg,
@@ -1504,6 +1717,7 @@ def create_app(
                         session._face_centroids_z = None
                     if res.rack is not None:
                         session.rack = res.rack
+                        session.flush_matrix_override = None
                     session.paint_mode = resolved_mode
                     session.planner = res.planner
                     session.cached_segmentation = res.segmentation if resolved_mode == "ai" else None
@@ -1517,6 +1731,11 @@ def create_app(
                     session.min_area_mm2 = req.min_area_mm2
                     session.slider = req.slider
                     session.flush_grams_per_swap = req.flush_grams_per_swap
+                    _apply_flush_params(
+                        session,
+                        multiplier=req.flush_multiplier,
+                        metric=req.flush_metric,
+                    )
                     session.object_name = res.match_result.object_name
                     session.painter_backend = res.match_result.backend_used
                     session.symmetry_score = res.segmentation.symmetry_score
@@ -1652,6 +1871,11 @@ def create_app(
             session.slider = req.slider
             session.flush_grams_per_swap = req.flush_grams_per_swap
             session.planner.flush_grams_per_swap = req.flush_grams_per_swap
+            _apply_flush_params(
+                session,
+                multiplier=req.flush_multiplier,
+                metric=req.flush_metric,
+            )
             session.planner.set_layer_height(req.layer_height_mm)
 
             opt = session.planner.merge_small_islands(
@@ -1863,11 +2087,34 @@ def create_app(
                 "scores": scores or None,
             }
 
+    @app.get("/api/session/{session_id}/flush_matrix")
+    def api_get_flush_matrix(session_id: str) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            return _build_flush_matrix_response(session)
+
+    @app.post("/api/session/{session_id}/flush_matrix")
+    def api_update_flush_matrix(session_id: str, req: FlushMatrixRequest) -> dict[str, Any]:
+        session = _require_session(session_id)
+        with session.lock:
+            try:
+                _apply_flush_params(
+                    session,
+                    multiplier=req.multiplier,
+                    metric=req.metric,
+                    matrix=req.matrix,
+                    reset_override=req.reset_override,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return _build_flush_matrix_response(session, include_swap_summary=True)
+
     @app.get("/api/session/{session_id}/export.3mf")
     def api_export_3mf(session_id: str) -> Response:
         session = _require_session(session_id)
         with session.lock:
             stem = Path(session.mesh_name).stem or "model"
+            flush_mat, flush_vec, flush_cfg, _ = session.resolve_flush_matrix()
             with tempfile.TemporaryDirectory(prefix="amspaint_exp_") as tmp:
                 out_path = Path(tmp) / f"{stem}_painted.3mf"
                 export_bambu_3mf(
@@ -1877,6 +2124,9 @@ def create_app(
                     face_slots=session.face_slots,
                     rack=session.rack,
                     model_name=stem,
+                    flush_matrix_mm3=flush_mat,
+                    flush_vector_mm3=flush_vec,
+                    flush_config=flush_cfg,
                 )
                 content = out_path.read_bytes()
 

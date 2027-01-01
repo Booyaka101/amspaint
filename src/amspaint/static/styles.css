@@ -265,6 +265,10 @@ button:disabled {
   font-size: 11px;
 }
 
+.btn-tiny[hidden] {
+  display: none;
+}
+
 .btn-primary,
 .btn-mini-primary {
   display: inline-flex;
@@ -1243,9 +1247,108 @@ button:disabled {
 
 .part-select-btn:focus-visible,
 .part-bay-select:focus-visible,
+.compact-select:focus-visible,
 .style-prompt-input:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
+}
+
+.compact-select {
+  min-width: 148px;
+  max-width: 185px;
+  height: 24px;
+  padding: 0 6px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+/* Asymmetric Flush Matrix */
+
+.flush-readout-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 7px 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.flush-readout-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text);
+}
+
+.flush-readout-label {
+  color: var(--text-dim);
+}
+
+.flush-readout-sub {
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.flush-matrix-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-input);
+  padding: 4px;
+}
+
+.flush-matrix-grid {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.fm-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 24px;
+  padding: 2px 3px;
+  border-radius: 2px;
+  font-size: 10px;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.fm-head {
+  background: var(--bg-surface);
+  color: var(--text-dim);
+  font-family: var(--font-mono);
+  font-size: 9px;
+}
+
+.fm-diag {
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--text-muted);
+}
+
+.fm-low {
+  background: rgba(0, 174, 66, 0.16);
+}
+
+.fm-med {
+  background: rgba(224, 159, 62, 0.18);
+}
+
+.fm-high {
+  background: rgba(224, 159, 62, 0.34);
+}
+
+.fm-max {
+  background: rgba(220, 76, 70, 0.38);
 }
 
 /* Auto-Paint Progress */

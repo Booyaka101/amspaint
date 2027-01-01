@@ -284,3 +284,36 @@ def test_3mf_serializes_and_roundtrips_asymmetric_flush_matrix_and_vector(tmp_pa
     assert parsed_single.flush_volumes_matrix[0, 0] == 0.0
     assert parsed_single.flush_volumes_vector is not None
     assert parsed_single.flush_volumes_vector.shape == (2,)
+
+
+def test_3mf_orca_header_and_flush_config_roundtrip(tmp_path: Path) -> None:
+    from amspaint.optimize.swap_planner import FlushVolumeConfig, validate_flush_matrix_for_slots
+
+    mesh = trimesh.creation.icosphere(subdivisions=1, radius=10.0)
+    face_slots = np.arange(len(mesh.faces), dtype=np.int32) % 4
+    rack = parse_spools_spec("#000000:black:PLA;#FFFFFF:white:PLA;#C12E1F:red:PLA;#F4EE2A:yellow:PLA")
+    cfg = FlushVolumeConfig(metric="cie76", global_multiplier=0.70)
+    expected = compute_rack_flush_volumes(rack, config=cfg)
+
+    base_3mf = tmp_path / "bambu_scaled.3mf"
+    export_bambu_3mf(base_3mf, mesh.vertices, mesh.faces, face_slots, rack=rack, flush_config=cfg)
+
+    orca_3mf = tmp_path / "orca_scaled.3mf"
+    with zipfile.ZipFile(base_3mf, "r") as zin, zipfile.ZipFile(orca_3mf, "w") as zout:
+        for item in zin.infolist():
+            raw = zin.read(item.filename)
+            if item.filename == "3D/3dmodel.model":
+                raw = raw.replace(b"BambuStudio-01.10.01.50", b"OrcaSlicer-02.3.0")
+            zout.writestr(item, raw)
+
+    parsed = read_bambu_3mf(orca_3mf, strict=True)
+    assert parsed.is_bambu_3mf
+    assert parsed.application == "OrcaSlicer-02.3.0"
+    assert parsed.painted_face_count > 0
+    np.testing.assert_array_equal(parsed.face_slots, face_slots)
+    assert parsed.flush_volumes_matrix is not None
+    np.testing.assert_allclose(parsed.flush_volumes_matrix, expected.matrix_mm3, atol=1e-5)
+
+    for bad in ([[0.0, 1.0], [1.0]], [[1.0, 0.0], [0.0, 0.0]], [[0.0, -1.0], [1.0, 0.0]]):
+        with pytest.raises(ValueError):
+            validate_flush_matrix_for_slots(bad, 2)

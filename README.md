@@ -7,7 +7,7 @@
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" /><img alt="Quick Start" src=".github/assets/btn-1-dark.svg" height="34" /></picture></a>&nbsp;
   <a href="#studio-ui"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="Studio UI" src=".github/assets/btn-2-dark.svg" height="34" /></picture></a>&nbsp;
-  <a href="https://github.com/Booyaka101/amspaint/releases/tag/v1.4.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="Release v1.4.0" src=".github/assets/btn-3-dark.svg" height="34" /></picture></a>
+  <a href="https://github.com/Booyaka101/amspaint/releases/tag/v1.5.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="Release v1.5.0" src=".github/assets/btn-3-dark.svg" height="34" /></picture></a>
 </p>
 
 <p align="center">
@@ -74,7 +74,10 @@ amspaint paint examples\3dbenchy.stl `
 # CPU Texture Quantize mode (no PyTorch/CUDA/HF weights required)
 amspaint paint figurine.glb --mode texture --auto-spools 4 --subdivide-edges --out figurine_ams.3mf
 
-# Inspect and validate an exported .3mf
+# Optimize an already-painted Bambu Studio / OrcaSlicer .3mf and tune flush volumes
+amspaint optimize-3mf painted_benchy.3mf --slider 0.25 --flush-multiplier 0.70 --out benchy_opt.3mf
+
+# Inspect and validate an exported .3mf (prints embedded flush matrix and Held-Karp purge)
 amspaint inspect-3mf 3dbenchy_painted.3mf
 ```
 
@@ -116,8 +119,9 @@ amspaint ui
 - Curated CC0 1.0 printable models in `examples/` (`3dbenchy.stl`, `spot_cow.stl`, `bob_duck.stl`, `blub_goldfish.stl`, documented in [examples/ATTRIBUTION.md](examples/ATTRIBUTION.md); shipped as binary STLs) with pre-matched AMS racks, plus drag-and-drop `.stl`/`.obj`/`.3mf`/`.ply`/`.glb`/`.gltf`/`.amspaint` loading
 - Neutral dark graphite CAD workspace with a Z-up `256 x 256 mm` Bambu textured PEI build plate, studio softbox IBL, and crease-aware smooth PLA shading
 - 4-to-16 AMS spool rack editor with 62 bundled Bambu Lab (PLA Basic, PLA Matte, PLA Silk, PETG HF/Basic) and Generic presets, **Auto-Pick Spools from Texture**, target prompts, per-bay reference image upload (`+Img`), and inline named Rack Presets
-- **AI Clay / Texture Quantize** mode pill with **Painter Engine** toggle (`Qwen3-VL` / `SigLIP`), **Symmetry Lock (Auto Mirror)**, optional style prompt, **Re-Colorize** (reuses cached 3D parts), conformal edge-subdivision toggle, real-time SSE progress streaming, and a live Z-layer swap density histogram
-- Three viewport shading modes (`Filaments`, `AI Regions`, `Swap Heat`), live **Purge vs Detail** and **Flush / Swap** sliders, per-bay **Filament Usage** breakdown with 1-click Bay Merge, and direct `.3mf` / `.amspaint` export
+- **AI Clay / Texture Quantize** mode pill with **Painter Engine** toggle (`Qwen3-VL` / `SigLIP`), **3D Lifter** selector (`Auto`, `SAM 2.1`, `PartField`, `P3-SAM` with fallback status), **Symmetry Lock (Auto Mirror)**, optional style prompt, **Re-Colorize** (reuses cached 3D parts), conformal edge-subdivision toggle, real-time SSE progress streaming, and a live Z-layer swap density histogram
+- Painted Bambu/Orca `.3mf` drag-and-drop import preserving `paint_color` face slots, imported filament colors, and embedded `flush_volumes_matrix` overrides
+- Three viewport shading modes (`Filaments`, `AI Regions`, `Swap Heat`), live **Purge vs Detail** and **Flush / Swap** sliders, a collapsible **Flush Matrix** panel (multiplier slider, `CIEDE2000` / `CIE76` metric toggle, color-coded `N x N` grid, and Held-Karp purge readout), per-bay **Filament Usage** breakdown with 1-click Bay Merge, and direct `.3mf` / `.amspaint` export
 
 ### Keyboard Shortcuts
 
@@ -205,10 +209,22 @@ Slicers & Companion Tools:
 | `paint` | `--slider` | `0.15` | Purge vs detail cleanup aggressiveness (`0..1`). |
 | `paint` | `--views` | `16` | Fibonacci sphere viewpoints (`4..32`, AI mode). |
 | `paint` | `--engine` | `auto` | Semantic painter engine: `auto`, `qwen_vl`, or `siglip`. |
+| `paint` | `--lifter` | `auto` | 3D segmentation lifter backend: `auto`, `sam2`, `partfield`, or `p3sam`. |
+| `paint` | `--flush-multiplier` | `1.0` | Global asymmetric flush matrix multiplier. |
+| `paint` | `--flush-metric` | `ciede2000` | Flush matrix color distance metric: `ciede2000` or `cie76`. |
 | `paint` | `--style` | `""` | Optional overall painting style hint for Qwen3-VL. |
 | `paint` | `--symmetry` / `--no-symmetry` | `True` | Enforce bilateral mirror symmetry on segmented parts. |
 | `paint` | `--preview` | `False` | Save a shaded PNG preview next to the output `.3mf`. |
+| `optimize-3mf` | `--out`, `-o` | `<stem>_optimized.3mf` | Import a painted `.3mf`, merge islands, tune flush matrix, and write an optimized `.3mf`. |
+| `optimize-3mf` | `--slider` | `0.15` | Purge vs detail cleanup aggressiveness (`0..1`). |
+| `optimize-3mf` | `--min-island-faces` | `12` | Minimum triangle count per color island. |
+| `optimize-3mf` | `--min-island-area` | `4.0` | Minimum surface area (mm^2) per color island. |
+| `optimize-3mf` | `--layer-height` | `0.20` | Slice layer height in mm (`0.04..1.0`). |
+| `optimize-3mf` | `--flush-multiplier` | `1.0` | Global asymmetric flush matrix multiplier. |
+| `optimize-3mf` | `--flush-metric` | `ciede2000` | Flush matrix color distance metric: `ciede2000` or `cie76`. |
 | `inspect-3mf` | `--layer-height` | `0.20` | Layer height (mm) for swap estimate. |
+| `inspect-3mf` | `--flush-multiplier` | `None` | Override global flush matrix multiplier instead of embedded matrix. |
+| `inspect-3mf` | `--flush-metric` | `None` | Override flush matrix metric (`ciede2000` or `cie76`). |
 
 Use `--engine qwen_vl` to require Qwen3-VL Set-of-Mark reasoning, `--engine siglip` for the faster SigLIP crop-scoring path, or `--engine auto` to use Qwen3-VL when cached on CUDA and fall back to SigLIP otherwise. `--mode auto` automatically selects CPU Texture Quantize whenever the input mesh carries UV textures, multi-material colors, or vertex/face colors and no `--spools` text prompts force GPU AI Clay mode.
 
@@ -233,7 +249,7 @@ All built-in sample meshes in `examples/` (`3dbenchy.stl`, `spot_cow.stl`, `bob_
 .\.venv\Scripts\python.exe -m pytest tests -v
 ```
 
-Previously observed on Windows 11 + RTX 4090 (`HF_HOME=D:\hf-cache`): 59 tests passed (v1.3.0 baseline), with additional deterministic CPU tests added in v1.4.0 covering CIEDE2000/CIE76 purge asymmetry, Held-Karp global optimality, 16-slot TSP speed, `.3mf` flush matrix/vector round-trip, `PartFieldLifter` / `P3SamLifter`, bilateral symmetry pairing, and SAM 2.1 fallback (65 total `test_*` functions in `tests/`).
+Previously observed on Windows 11 + RTX 4090 (`HF_HOME=D:\hf-cache`): 72/72 tests passed (v1.5.0, including deterministic CPU coverage for painted `.3mf` upload/override/export round-trip, `optimize-3mf`, `inspect-3mf` flush matrix output, HTTP 400 matrix validation, OrcaSlicer headers, and `lifter_backend` forwarding).
 
 Limitations:
 

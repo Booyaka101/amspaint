@@ -24,7 +24,12 @@ const state = {
   paintMode: 'ai', // 'ai' | 'texture'
   subdivideEdges: true,
   matcherBackend: 'auto',
+  lifterBackend: 'auto',
+  availableLifters: { sam2: true, partfield: false, p3sam: false },
   autoSymmetry: true,
+  flushMultiplier: 1.0,
+  flushMetric: 'ciede2000',
+  flushIsOverride: false,
   regions: [],
   objectName: '',
   painterBackend: '',
@@ -60,6 +65,7 @@ const state = {
   lastSwapSummary: null,
   clipZMm: Infinity,
   optimizeTimer: null,
+  flushTimer: null,
   activeJobSource: null,
 };
 
@@ -132,6 +138,7 @@ const el = {
   textureSourceNote: document.getElementById('texture-source-note'),
   viewPresetBtns: document.querySelectorAll('#view-preset-group .seg-btn'),
   painterEngineBtns: document.querySelectorAll('#painter-engine-group .seg-btn'),
+  lifterBackendSelect: document.getElementById('lifter-backend-select'),
   chkAutoSymmetry: document.getElementById('chk-auto-symmetry'),
   paintStylePrompt: document.getElementById('paint-style-prompt'),
   btnAutoPaint: document.getElementById('btn-auto-paint'),
@@ -156,6 +163,14 @@ const el = {
   flushGramsVal: document.getElementById('flush-grams-val'),
   spoolUsageList: document.getElementById('spool-usage-list'),
   btnResetRaw: document.getElementById('btn-reset-raw'),
+  flushMatrixSummaryTag: document.getElementById('flush-matrix-summary-tag'),
+  flushMultiplierVal: document.getElementById('flush-multiplier-val'),
+  sliderFlushMultiplier: document.getElementById('slider-flush-multiplier'),
+  flushMetricBtns: document.querySelectorAll('#flush-metric-group .seg-btn'),
+  flushAsymmetricReadout: document.getElementById('flush-asymmetric-readout'),
+  flushTspSavings: document.getElementById('flush-tsp-savings'),
+  btnFlushReset: document.getElementById('btn-flush-reset'),
+  flushMatrixGrid: document.getElementById('flush-matrix-grid'),
   detectedObjectBanner: document.getElementById('detected-object-banner'),
   partsList: document.getElementById('parts-list'),
   regionSummaryTag: document.getElementById('region-summary-tag'),
@@ -1080,6 +1095,10 @@ async function loadEnvironmentAndCatalog() {
 
   state.cudaAvailable = Boolean(health.cuda_available);
   state.vlmReady = Boolean(health.vlm_ready);
+  if (health.available_lifters) {
+    state.availableLifters = health.available_lifters;
+    syncLifterOptions();
+  }
   if (health.cuda_available) {
     el.gpuDot.className = 'dot ok';
     el.gpuStatusText.textContent = `${health.gpu_name} · ${health.vram_free_gb}/${health.vram_total_gb} GB`;
@@ -1176,6 +1195,178 @@ function syncColorSourceUI() {
   }
 }
 
+function syncLifterOptions() {
+  if (!el.lifterBackendSelect) return;
+  const labels = {
+    auto: 'Auto (best available)',
+    sam2: state.availableLifters.sam2 ? 'SAM 2.1 (multi-view)' : 'SAM 2.1 (missing deps)',
+    partfield: state.availableLifters.partfield
+      ? 'PartField (native 3D)'
+      : 'PartField (SAM2 fallback)',
+    p3sam: state.availableLifters.p3sam
+      ? 'P3-SAM (proposals)'
+      : 'P3-SAM (SAM2 fallback)',
+  };
+  Array.from(el.lifterBackendSelect.options).forEach((opt) => {
+    if (labels[opt.value]) opt.textContent = labels[opt.value];
+  });
+}
+
+function syncFlushMetricButtons(metric) {
+  const norm = metric === 'cie76' ? 'cie76' : 'ciede2000';
+  state.flushMetric = norm;
+  el.flushMetricBtns.forEach((btn) => {
+    const active = btn.dataset.metric === norm;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+function flushCellClass(val) {
+  if (val <= 180) return 'fm-low';
+  if (val <= 320) return 'fm-med';
+  if (val <= 500) return 'fm-high';
+  return 'fm-max';
+}
+
+function renderFlushMatrixFromSummary(summary) {
+  if (!summary) return;
+  const mult = Number(summary.flush_multiplier ?? state.flushMultiplier ?? 1.0);
+  const metric = summary.flush_metric || state.flushMetric || 'ciede2000';
+  const isOverride = Boolean(summary.flush_is_override);
+  const purgeMm3 = Number(summary.asymmetric_purge_mm3 ?? 0);
+  const purgeGrams = Number(summary.asymmetric_purge_grams ?? 0);
+  const swapPlan = summary.swap_plan || {};
+  const tspPct = Number(swapPlan.flush_pct_saved ?? 0);
+
+  state.flushMultiplier = mult;
+  state.flushIsOverride = isOverride;
+  syncFlushMetricButtons(metric);
+
+  if (el.sliderFlushMultiplier && document.activeElement !== el.sliderFlushMultiplier) {
+    const clamped = Math.max(0.3, Math.min(1.5, mult));
+    el.sliderFlushMultiplier.value = clamped.toFixed(2);
+    syncRangeProgress(el.sliderFlushMultiplier);
+  }
+  if (el.flushMultiplierVal) {
+    el.flushMultiplierVal.textContent = `${mult.toFixed(2)}x`;
+  }
+  if (el.flushMatrixSummaryTag) {
+    const tagPrefix = isOverride ? 'Custom' : `${mult.toFixed(2)}x`;
+    el.flushMatrixSummaryTag.textContent = `${tagPrefix} · ${purgeGrams.toFixed(1)} g`;
+  }
+  if (el.flushAsymmetricReadout) {
+    el.flushAsymmetricReadout.textContent = `${purgeGrams.toFixed(1)} g (${Math.round(purgeMm3).toLocaleString()} mm³)`;
+  }
+  if (el.flushTspSavings) {
+    el.flushTspSavings.textContent = isOverride
+      ? `Imported/custom matrix · TSP saved ${tspPct.toFixed(1)}%`
+      : `TSP saved ${tspPct.toFixed(1)}% vs naive order`;
+  }
+  if (el.btnFlushReset) {
+    el.btnFlushReset.hidden = !isOverride;
+  }
+
+  if (!el.flushMatrixGrid) return;
+  const matrix = Array.isArray(summary.flush_matrix) ? summary.flush_matrix : [];
+  el.flushMatrixGrid.innerHTML = '';
+  const n = matrix.length;
+  if (!n) return;
+
+  el.flushMatrixGrid.style.gridTemplateColumns = `34px repeat(${n}, minmax(38px, 1fr))`;
+
+  const corner = document.createElement('div');
+  corner.className = 'fm-cell fm-head';
+  corner.textContent = '↓ / →';
+  el.flushMatrixGrid.appendChild(corner);
+
+  for (let j = 0; j < n; j += 1) {
+    const sp = state.rack[j];
+    const head = document.createElement('div');
+    head.className = 'fm-cell fm-head';
+    const dot = document.createElement('span');
+    dot.className = 'mini-dot';
+    dot.style.background = safeHexColor(sp ? sp.color_hex : '#888888');
+    const lbl = document.createElement('span');
+    lbl.textContent = amsBayLabel(j);
+    head.append(dot, lbl);
+    el.flushMatrixGrid.appendChild(head);
+  }
+
+  for (let i = 0; i < n; i += 1) {
+    const spRow = state.rack[i];
+    const rHead = document.createElement('div');
+    rHead.className = 'fm-cell fm-head';
+    const dot = document.createElement('span');
+    dot.className = 'mini-dot';
+    dot.style.background = safeHexColor(spRow ? spRow.color_hex : '#888888');
+    const lbl = document.createElement('span');
+    lbl.textContent = amsBayLabel(i);
+    rHead.append(dot, lbl);
+    el.flushMatrixGrid.appendChild(rHead);
+
+    const rowVals = Array.isArray(matrix[i]) ? matrix[i] : [];
+    for (let j = 0; j < n; j += 1) {
+      const cell = document.createElement('div');
+      if (i === j) {
+        cell.className = 'fm-cell fm-diag mono';
+        cell.textContent = '–';
+        cell.title = `${amsBayLabel(i)} (same filament)`;
+      } else {
+        const val = Number(rowVals[j] ?? 0);
+        cell.className = `fm-cell ${flushCellClass(val)} mono`;
+        cell.textContent = String(Math.round(val));
+        cell.title = `${amsBayLabel(i)} → ${amsBayLabel(j)}: ${val.toFixed(1)} mm³`;
+      }
+      el.flushMatrixGrid.appendChild(cell);
+    }
+  }
+}
+
+function scheduleFlushMatrixUpdate(payload) {
+  if (!state.sessionId) return;
+  clearTimeout(state.flushTimer);
+  state.flushTimer = setTimeout(() => updateFlushMatrix(payload), 120);
+}
+
+async function updateFlushMatrix(payload) {
+  if (!state.sessionId) return;
+  try {
+    const data = await fetchJson(`/api/session/${state.sessionId}/flush_matrix`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    if (data.swap_summary) {
+      updateSwapStatsUI(data.swap_summary);
+    }
+  } catch (err) {
+    showToast(`Flush matrix update failed: ${err.message}`, true);
+  }
+}
+
+async function refreshFlushMatrix() {
+  if (!state.sessionId) return;
+  try {
+    const data = await fetchJson(`/api/session/${state.sessionId}/flush_matrix`);
+    const merged = {
+      ...(state.lastSwapSummary || {}),
+      flush_multiplier: data.flush_multiplier,
+      flush_metric: data.flush_metric,
+      flush_is_override: data.is_override,
+      flush_matrix: data.matrix_mm3,
+      flush_vector: data.vector_mm3,
+      asymmetric_purge_mm3: data.asymmetric_purge_mm3,
+      asymmetric_purge_grams: data.asymmetric_purge_grams,
+      swap_plan: data.swap_plan,
+    };
+    state.lastSwapSummary = merged;
+    renderFlushMatrixFromSummary(merged);
+  } catch (err) {
+    showToast(`Could not refresh flush matrix: ${err.message}`, true);
+  }
+}
+
 async function autoPickSpoolsFromTexture() {
   if (!state.sessionId || !state.hasTexture) return;
   el.btnAutoSpools.disabled = true;
@@ -1192,6 +1383,7 @@ async function autoPickSpoolsFromTexture() {
       renderSpoolRack();
       renderPartsList();
       recolorGeometryFaces();
+      await refreshFlushMatrix();
       showToast(`Auto-picked ${state.rack.length} Bambu spools from ${formatColorSourceLabel(data.color_source_kind)}`);
       setStatusHint(`Auto-picked ${state.rack.length} spools via Lab k-means++`);
     }
@@ -1261,6 +1453,9 @@ async function hydrateSession(sessionState) {
       el.sliderFlushGrams.value = Number(op.flush_grams_per_swap ?? 0.45).toFixed(2);
       el.flushGramsVal.textContent = `${el.sliderFlushGrams.value} g`;
     }
+    state.flushMultiplier = Number(op.flush_multiplier ?? 1.0);
+    state.flushIsOverride = Boolean(op.flush_is_override);
+    syncFlushMetricButtons(op.flush_metric || 'ciede2000');
     syncAllRanges();
   }
 
@@ -1296,6 +1491,11 @@ async function uploadMeshFile(file) {
     const data = await fetchJson('/api/mesh/upload', { method: 'POST', body: fd });
     el.sampleSelect.value = '';
     await hydrateSession(data);
+    if (data.has_painted && file.name.toLowerCase().endsWith('.3mf')) {
+      showToast(
+        `Loaded painted 3MF (${data.rack?.slots?.length || 0} spools, ${(data.mesh_stats?.cleaned_faces || 0).toLocaleString()} tris)`
+      );
+    }
   } catch (err) {
     showToast(`Upload failed: ${err.message}`, true);
   }
@@ -1309,6 +1509,11 @@ async function loadProjectFile(file) {
     const data = await fetchJson('/api/project/load', { method: 'POST', body: fd });
     el.sampleSelect.value = '';
     await hydrateSession(data);
+    if (data.has_painted && file.name.toLowerCase().endsWith('.3mf')) {
+      showToast(
+        `Loaded painted 3MF (${data.rack?.slots?.length || 0} spools, ${(data.mesh_stats?.cleaned_faces || 0).toLocaleString()} tris)`
+      );
+    }
     showToast(`Restored project ${file.name}`);
   } catch (err) {
     showToast(`Project load failed: ${err.message}`, true);
@@ -1351,6 +1556,7 @@ async function pushRackToSession() {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ name: 'Studio AMS Rack', slots: state.rack }),
   });
+  await refreshFlushMatrix();
 }
 
 function makePresetOptionsHtml(selectedId, fallbackHex) {
@@ -1541,7 +1747,10 @@ async function startAutoPaint(recolorizeOnly = false) {
       min_faces: parseInt(el.sliderMinFaces.value, 10),
       slider: parseInt(el.sliderPurge.value, 10) / 100.0,
       flush_grams_per_swap: parseFloat(el.sliderFlushGrams?.value || '0.45'),
+      flush_multiplier: state.flushMultiplier,
+      flush_metric: state.flushMetric,
       matcher_backend: state.matcherBackend,
+      lifter_backend: state.lifterBackend,
       style_prompt: (el.paintStylePrompt?.value || '').trim(),
       auto_symmetry: state.autoSymmetry,
       recolorize_only: Boolean(recolorizeOnly),
@@ -1706,6 +1915,7 @@ function updateSwapStatsUI(summary) {
   el.statusSwapLine.textContent = `Swaps: ${beforeSwaps} -> ${afterSwaps} (-${pctSaved}%) | Flush: ${flushGrams} g | Layers: ${affLayers}/${totalLayers}`;
   renderSwapHistogram(summary);
   renderSpoolUsage(summary);
+  renderFlushMatrixFromSummary(summary);
   if (state.shadingMode === 'heatmap') {
     recolorGeometryFaces();
   }
@@ -2470,6 +2680,33 @@ function wireEvents() {
       updateAutopaintMeta();
     });
   });
+  if (el.lifterBackendSelect) {
+    el.lifterBackendSelect.addEventListener('change', () => {
+      state.lifterBackend = el.lifterBackendSelect.value || 'auto';
+    });
+  }
+  if (el.sliderFlushMultiplier) {
+    el.sliderFlushMultiplier.addEventListener('input', () => {
+      const val = parseFloat(el.sliderFlushMultiplier.value);
+      state.flushMultiplier = val;
+      if (el.flushMultiplierVal) {
+        el.flushMultiplierVal.textContent = `${val.toFixed(2)}x`;
+      }
+      scheduleFlushMatrixUpdate({ multiplier: val });
+    });
+  }
+  el.flushMetricBtns.forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const metric = btn.dataset.metric || 'ciede2000';
+      syncFlushMetricButtons(metric);
+      updateFlushMatrix({ metric });
+    });
+  });
+  if (el.btnFlushReset) {
+    el.btnFlushReset.addEventListener('click', () => {
+      updateFlushMatrix({ reset_override: true });
+    });
+  }
   if (el.chkAutoSymmetry) {
     el.chkAutoSymmetry.addEventListener('change', () => {
       state.autoSymmetry = Boolean(el.chkAutoSymmetry.checked);

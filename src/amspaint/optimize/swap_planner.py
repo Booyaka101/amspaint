@@ -1082,6 +1082,22 @@ def _validate_flush_matrix(matrix: np.ndarray) -> np.ndarray:
     return arr
 
 
+def validate_flush_matrix_for_slots(matrix: Any, expected_slots: int) -> np.ndarray:
+    """Validate an ``(expected_slots, expected_slots)`` flush matrix with zero diagonal."""
+    try:
+        arr = _validate_flush_matrix(matrix)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(str(exc)) from exc
+    if arr.shape != (expected_slots, expected_slots):
+        raise ValueError(
+            f"flush_matrix_mm3 shape {arr.shape} does not match rack slot count "
+            f"({expected_slots}, {expected_slots})"
+        )
+    if not np.allclose(np.diag(arr), 0.0):
+        raise ValueError("flush_matrix_mm3 diagonal entries must be 0")
+    return arr
+
+
 @dataclass(frozen=True, slots=True)
 class FlushVolumeConfig:
     """Physically grounded asymmetric CIELAB purge volume parameters."""

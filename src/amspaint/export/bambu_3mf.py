@@ -17,8 +17,8 @@ from amspaint.optimize.swap_planner import (
     FlushVolumeConfig,
     _flush_vector_from_matrix,
     _format_flush_value,
-    _validate_flush_matrix,
     compute_rack_flush_volumes,
+    validate_flush_matrix_for_slots,
 )
 from amspaint.presets.spools import SpoolRack, SpoolSlot, default_rack, match_closest_preset
 
@@ -239,13 +239,7 @@ def _build_project_settings(
     computed = compute_rack_flush_volumes(rack, config=flush_config)
 
     if flush_matrix_mm3 is not None:
-        mat = _validate_flush_matrix(flush_matrix_mm3)
-        if mat.shape != (n_slots, n_slots):
-            raise ValueError(
-                f"flush_matrix_mm3 shape {mat.shape} does not match rack slot count ({n_slots}, {n_slots})"
-            )
-        if not np.allclose(np.diag(mat), 0.0):
-            raise ValueError("flush_matrix_mm3 diagonal entries must be 0")
+        mat = validate_flush_matrix_for_slots(flush_matrix_mm3, n_slots)
     else:
         mat = computed.matrix_mm3
 
@@ -701,11 +695,25 @@ def read_bambu_3mf(path: str | Path, strict: bool = True) -> Bambu3MFData:
         n_slots = min(16, n_slots)
 
         if colours:
+            nozzle_temps = project_settings.get("nozzle_temperature") or []
+            bed_temps = project_settings.get("hot_plate_temp") or []
             rack_slots: list[SpoolSlot] = []
             for idx in range(n_slots):
                 color = colours[idx] if idx < len(colours) else "#FFFFFF"
                 ftype = types[idx] if idx < len(types) else "PLA"
                 matched = match_closest_preset(color, filament_type=ftype)
+                raw_nozzle = nozzle_temps[idx] if idx < len(nozzle_temps) else None
+                raw_bed = bed_temps[idx] if idx < len(bed_temps) else None
+                nozzle_c = (
+                    int(raw_nozzle)
+                    if isinstance(raw_nozzle, (int, str)) and str(raw_nozzle).isdigit()
+                    else matched.nozzle_temp_c
+                )
+                bed_c = (
+                    int(raw_bed)
+                    if isinstance(raw_bed, (int, str)) and str(raw_bed).isdigit()
+                    else matched.bed_temp_c
+                )
                 rack_slots.append(
                     SpoolSlot(
                         slot_index=idx,
@@ -719,6 +727,9 @@ def read_bambu_3mf(path: str | Path, strict: bool = True) -> Bambu3MFData:
                             else matched.filament_settings_id
                         ),
                         preset_id=ids[idx] if idx < len(ids) else None,
+                        nozzle_temp_c=nozzle_c,
+                        bed_temp_c=bed_c,
+                        flush_multiplier=matched.flush_multiplier,
                     )
                 )
             rack = SpoolRack(name=model_name, slots=rack_slots)

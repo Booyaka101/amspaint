@@ -31,6 +31,7 @@ def test_cli_version_and_doctor() -> None:
     assert f"AMSPaint: {__version__}" in res_doc.stdout
     assert "ModernGL:" in res_doc.stdout
     assert "HF_HOME:" in res_doc.stdout
+    assert "Lifters:" in res_doc.stdout
 
 
 def test_cli_inspect_3mf(tmp_path: Path) -> None:
@@ -43,7 +44,16 @@ def test_cli_inspect_3mf(tmp_path: Path) -> None:
     assert res.exit_code == 0
     assert "Bambu schema: True" in res.stdout
     assert "Swap Estimate" in res.stdout
+    assert "Flush Matrix (embedded, 4x4)" in res.stdout
+    assert "Held-Karp Purge" in res.stdout
     assert "A1" in res.stdout
+
+    res_override = runner.invoke(
+        app,
+        ["inspect-3mf", str(out_3mf), "--flush-multiplier", "0.7", "--flush-metric", "cie76"],
+    )
+    assert res_override.exit_code == 0
+    assert "computed 0.70x CIE76" in res_override.stdout
 
 
 def test_cli_paint_rejects_invalid_engine_and_mode(tmp_path: Path) -> None:
@@ -58,6 +68,106 @@ def test_cli_paint_rejects_invalid_engine_and_mode(tmp_path: Path) -> None:
     bad_engine = runner.invoke(app, ["paint", str(stl_path), "--engine", "bogus"])
     assert bad_engine.exit_code == 1
     assert "Invalid --engine" in bad_engine.output
+
+    bad_lifter = runner.invoke(app, ["paint", str(stl_path), "--lifter", "bogus"])
+    assert bad_lifter.exit_code == 1
+    assert "Invalid --lifter" in bad_lifter.output
+
+    bad_metric = runner.invoke(app, ["paint", str(stl_path), "--flush-metric", "bogus"])
+    assert bad_metric.exit_code == 1
+    assert "Invalid --flush-metric" in bad_metric.output
+
+
+def test_cli_optimize_3mf_roundtrip_and_texture_flush_flags(tmp_path: Path) -> None:
+    from amspaint.optimize.swap_planner import FlushVolumeConfig, compute_rack_flush_volumes
+    from amspaint.presets.spools import parse_spools_spec
+
+    mesh = trimesh.creation.icosphere(subdivisions=2, radius=18.0)
+    cz = mesh.triangles_center[:, 2]
+    slots = (cz >= float(np.median(cz))).astype(np.int32)
+    # Inject small single-face micro-islands across slots 2 and 3
+    slots[::25] = 2
+    slots[7::35] = 3
+    rack = parse_spools_spec("#000000:black:PLA;#FFFFFF:white:PLA;#C12E1F:red:PLA;#F4EE2A:yellow:PLA")
+
+    src_3mf = tmp_path / "painted_ico.3mf"
+    out_3mf = tmp_path / "ico_opt.3mf"
+    export_bambu_3mf(src_3mf, mesh.vertices, mesh.faces, slots, rack=rack, model_name="painted_ico")
+
+    res = runner.invoke(
+        app,
+        [
+            "optimize-3mf",
+            str(src_3mf),
+            "--slider",
+            "0.25",
+            "--flush-multiplier",
+            "0.70",
+            "--out",
+            str(out_3mf),
+        ],
+    )
+    assert res.exit_code == 0, res.stdout + "\n" + res.stderr
+    assert f"Loaded painted 3MF (4 spools, {len(mesh.faces):,} faces)" in res.stdout
+    assert "Held-Karp Purge (0.70x CIEDE2000)" in res.stdout
+    assert "mm^3" in res.stdout
+    assert out_3mf.exists()
+
+    expected = compute_rack_flush_volumes(
+        rack, config=FlushVolumeConfig(metric="ciede2000", global_multiplier=0.70)
+    )
+    parsed = read_bambu_3mf(out_3mf, strict=True)
+    assert parsed.is_bambu_3mf
+    assert len(parsed.faces) == len(mesh.faces)
+    assert parsed.flush_volumes_matrix is not None
+    assert parsed.flush_volumes_vector is not None
+    np.testing.assert_allclose(parsed.flush_volumes_matrix, expected.matrix_mm3, atol=1e-5)
+    np.testing.assert_allclose(parsed.flush_volumes_vector, expected.vector_mm3, atol=1e-5)
+
+    # Validation errors exit 1 cleanly
+    bad_metric = runner.invoke(app, ["optimize-3mf", str(src_3mf), "--flush-metric", "delta_bad"])
+    assert bad_metric.exit_code == 1
+    assert "Invalid --flush-metric" in bad_metric.output
+    missing = runner.invoke(app, ["optimize-3mf", str(tmp_path / "missing.3mf")])
+    assert missing.exit_code == 1
+
+    # CLI paint in CPU texture mode writes scaled flush matrix
+    ply_mesh = trimesh.creation.box(extents=(20.0, 20.0, 20.0))
+    vc = np.zeros((len(ply_mesh.vertices), 4), dtype=np.uint8)
+    vc[:, 3] = 255
+    vc[ply_mesh.vertices[:, 2] >= 0.0, :3] = [200, 30, 30]
+    vc[ply_mesh.vertices[:, 2] < 0.0, :3] = [245, 245, 245]
+    ply_mesh.visual.vertex_colors = vc
+    ply_path = tmp_path / "two_tone.ply"
+    ply_mesh.export(ply_path)
+
+    tex_out = tmp_path / "two_tone_opt.3mf"
+    tex_res = runner.invoke(
+        app,
+        [
+            "paint",
+            str(ply_path),
+            "--mode",
+            "texture",
+            "--auto-spools",
+            "4",
+            "--flush-multiplier",
+            "0.70",
+            "--flush-metric",
+            "cie76",
+            "--out",
+            str(tex_out),
+        ],
+    )
+    assert tex_res.exit_code == 0, tex_res.stdout + "\n" + tex_res.stderr
+    assert "Held-Karp" in tex_res.stdout
+    assert "0.70x CIE76" in tex_res.stdout
+    tex_parsed = read_bambu_3mf(tex_out, strict=True)
+    tex_expected = compute_rack_flush_volumes(
+        tex_parsed.rack, config=FlushVolumeConfig(metric="cie76", global_multiplier=0.70)
+    )
+    assert tex_parsed.flush_volumes_matrix is not None
+    np.testing.assert_allclose(tex_parsed.flush_volumes_matrix, tex_expected.matrix_mm3, atol=1e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA RTX 4090 GPU required for E2E paint test")
