@@ -2,6 +2,17 @@
 
 All notable changes to AMSPaint are documented in this file.
 
+## [1.5.0] - 2027-01-01
+
+### Added
+- **Painted Bambu/Orca `.3mf` Round-Trip Import & `optimize-3mf` CLI** (`src/amspaint/server.py`, `src/amspaint/cli.py`, `src/amspaint/export/bambu_3mf.py`): `POST /api/mesh/upload` now probes `.3mf` uploads with `read_bambu_3mf(..., strict=False)` before falling back to `load_and_prepare_mesh`, preserving face order (`process=False`), `paint_color` face slots, imported filament colors (ignoring ambient `rack_json`), `has_painted=True`, and valid imported `flush_volumes_matrix` overrides while leaving unpainted `.3mf` uploads on the standard path. Added `amspaint optimize-3mf <input.3mf>` with `--out`, `--slider`, `--min-island-faces`, `--min-island-area`, `--layer-height`, `--flush-multiplier`, and `--flush-metric`.
+- **End-to-End Asymmetric CIELAB Flush Matrix & Held-Karp TSP** (`src/amspaint/optimize/swap_planner.py`, `src/amspaint/server.py`, `src/amspaint/cli.py`, `src/amspaint/static/`): Added shared `validate_flush_matrix_for_slots`, session-level `flush_multiplier` / `flush_metric` / `flush_matrix_override`, Held-Karp purge stats (`asymmetric_purge_mm3`, `asymmetric_purge_grams`, `flush_multiplier`, `flush_metric`, `flush_matrix`, `flush_vector`, `flush_is_override`, `swap_plan`) in `StudioSession.swap_summary()`, `GET/POST /api/session/{id}/flush_matrix` (returning HTTP 400 on invalid shape, negative/non-finite entries, or non-zero diagonal), active flush matrix/vector export in `GET /export.3mf` and `amspaint paint`, optional flush params on `PaintRequest` / `OptimizeRequest`, embedded flush matrix and Held-Karp reporting in `amspaint inspect-3mf` (with `--flush-multiplier` and `--flush-metric` overrides), and a collapsible Studio UI Flush Matrix panel with multiplier slider (`0.30x` to `1.50x`), `CIEDE2000` / `CIE76` toggle, override reset button, and color-coded `N x N` grid.
+- **Pluggable 3D Lifter Selection** (`src/amspaint/cli.py`, `src/amspaint/server.py`, `src/amspaint/static/`): Added validated `--lifter {auto,sam2,partfield,p3sam}` to `amspaint paint`, `lifter_backend` on `PaintRequest`, zero-torch `available_lifters` reporting in `/api/health` and `amspaint doctor`, and a Studio UI 3D Lifter dropdown showing SAM 2.1 fallback labels when optional native packages or checkpoints are absent.
+- **Round-Trip & API Test Coverage** (`tests/test_server_api.py`, `tests/test_cli.py`, `tests/test_3mf_roundtrip.py`): Added deterministic CPU tests covering painted `.3mf` upload/override/export round-trips, conflicting `rack_json` handling, HTTP 400 matrix validation, rack shrinking safety, OrcaSlicer header parsing, `optimize-3mf`, `inspect-3mf` flush matrix overrides, invalid CLI flags, and `lifter_backend` forwarding.
+
+### Fixed
+- **Preset `flush_multiplier` & Temp Preservation in `read_bambu_3mf`** (`src/amspaint/export/bambu_3mf.py`): Restored `flush_multiplier`, `nozzle_temp_c`, and `bed_temp_c` from the matched preset and `project_settings.config` when reading Bambu/Orca `.3mf` archives so re-exported racks round-trip asymmetric flush matrices identically.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added
