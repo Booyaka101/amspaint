@@ -2,7 +2,7 @@
   "title": "AMSPaint",
   "repo_slug": "amspaint",
   "category": "3D / FDM STUDIO",
-  "meta_right": "v1.5.0 · PYTHON / CUDA · MIT",
+  "meta_right": "v1.6.0 · PYTHON / CUDA · MIT",
   "tagline": "Offline multi-color 3D mesh auto-painter for Bambu Studio and OrcaSlicer with native AMS 3MF export.",
   "schematic": "cad",
   "status": "ok",
@@ -15,7 +15,7 @@
   "buttons": [
     {"label": "QUICK START", "primary": true},
     {"label": "STUDIO UI"},
-    {"label": "RELEASE V1.5.0"}
+    {"label": "RELEASE V1.6.0"}
   ],
   "pipeline": [
     {"title": "1. INGEST", "lines": ["STL / OBJ / 3MF / GLB", "Color-safe + proxy"]},
