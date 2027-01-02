@@ -2,6 +2,13 @@
 
 All notable changes to AMSPaint are documented in this file.
 
+## [1.6.0] - 2027-01-02
+
+### Changed
+- **Booyaka v3 Studio UI Theme** (`src/amspaint/static/styles.css`, `src/amspaint/static/index.html`, `src/amspaint/static/app.js`): Refreshed the offline Studio workbench onto the Booyaka v3 Pure Paper (light) and Crisp Obsidian (dark) palette with Signal Terracotta accents, zero CDN dependencies, translucent semantic tints, flat neutral disabled CTAs, custom `.sw-control` switches, and SVG-chevron selects.
+- **Theme Persistence, Viewport Sync & Embed Mode** (`src/amspaint/static/app.js`, `src/amspaint/static/index.html`): Added topbar light/dark toggle backed by `localStorage["booyaka:theme"]`, `prefers-color-scheme` fallback, same-origin `postMessage` (`booyaka:theme`) sync, `?embed=1` chrome-hiding mode, and synchronized Three.js scene backdrop, hemisphere ground, brush ring, height-band helper, PEI plate accents, and swap histogram colors.
+- **Metric Ledger & Keyboard Shortcuts** (`src/amspaint/static/index.html`, `src/amspaint/static/app.js`): Added inline hairline metric ledger (`MODEL`, `TRIS`, `DIMS`, `BAYS`, `SWAPS`, `PURGE`, `SAVED`) synced alongside rail KPIs, the 16x16 Booyaka101 SVG emblem and favicon, and `Ctrl+Enter`, `/`, `?`, and `Escape` shortcuts.
+
 ## [1.5.0] - 2027-01-01
 
 ### Added

@@ -7,7 +7,7 @@
 <p align="center">
   <a href="#quick-start"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" /><img alt="Quick Start" src=".github/assets/btn-1-dark.svg" height="34" /></picture></a>&nbsp;
   <a href="#studio-ui"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" /><img alt="Studio UI" src=".github/assets/btn-2-dark.svg" height="34" /></picture></a>&nbsp;
-  <a href="https://github.com/Booyaka101/amspaint/releases/tag/v1.5.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="Release v1.5.0" src=".github/assets/btn-3-dark.svg" height="34" /></picture></a>
+  <a href="https://github.com/Booyaka101/amspaint/releases/tag/v1.6.0"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" /><source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" /><img alt="Release v1.6.0" src=".github/assets/btn-3-dark.svg" height="34" /></picture></a>
 </p>
 
 <p align="center">
