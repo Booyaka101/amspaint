@@ -3,9 +3,22 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="color-scheme" content="dark">
   <title>AMSPaint Studio</title>
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpolygon points='12,2 21,7 21,17 12,22 3,17 3,7' fill='%231e2024' stroke='%2300ae42' stroke-width='2'/%3E%3Cpolygon points='12,2 21,7 12,12 3,7' fill='%23e6e8ec' fill-opacity='0.85'/%3E%3Cpolygon points='12,12 21,7 21,17 12,22' fill='%2300ae42'/%3E%3Cpolygon points='3,7 12,12 12,22 3,17' fill='%23c12e1f'/%3E%3C/svg%3E">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16' fill='none'%3E%3Crect width='16' height='16' rx='3' fill='%23131315'/%3E%3Crect x='1.25' y='1.25' width='13.5' height='13.5' rx='2' stroke='%23f4f4f6' stroke-width='1.1'/%3E%3Crect x='3.25' y='3.25' width='5' height='5' rx='0.75' fill='%23d94e2a'/%3E%3Cline x1='10' y1='3.75' x2='12.75' y2='3.75' stroke='%23f4f4f6' stroke-width='1.2' stroke-linecap='square'/%3E%3Cline x1='10' y1='6.75' x2='12.75' y2='6.75' stroke='%23f4f4f6' stroke-width='1.2' stroke-linecap='square'/%3E%3Cline x1='3.25' y1='11.25' x2='12.75' y2='11.25' stroke='%23f4f4f6' stroke-width='1.2' stroke-linecap='square'/%3E%3C/svg%3E">
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(window.location.search);
+        if (params.get('embed') === '1') {
+          document.documentElement.dataset.embed = '1';
+        }
+        var saved = window.localStorage.getItem('booyaka:theme');
+        if (saved === 'light' || saved === 'dark') {
+          document.documentElement.dataset.theme = saved;
+        }
+      } catch (e) {}
+    })();
+  </script>
   <script type="importmap">
     {
       "imports": {
@@ -13,483 +26,591 @@
       }
     }
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=10">
+  <link rel="stylesheet" href="/static/styles.css?v=11">
 </head>
 <body>
   <div class="studio-shell">
-    <!-- Top Menu Bar (40px) -->
-    <header class="menubar">
-      <div class="menubar-left">
-        <div class="brand">
-          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-            <polygon points="12,2 21,7 21,17 12,22 3,17 3,7" fill="none" stroke="#969ba6" stroke-width="1.6"/>
-            <polygon points="12,2 21,7 12,12 3,7" fill="#e6e8ec" fill-opacity="0.75"/>
-            <polygon points="12,12 21,7 21,17 12,22" fill="#00ae42" fill-opacity="0.9"/>
-            <polygon points="3,7 12,12 12,22 3,17" fill="#c12e1f" fill-opacity="0.9"/>
-          </svg>
-          <span class="brand-name">AMSPaint</span>
-        </div>
+    <!-- Top Instrument Bar (46px) -->
+    <header class="topbar" data-hide-embed>
+      <div class="topbar-left">
+        <svg class="brand-mark" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+          <rect x="0.75" y="0.75" width="14.5" height="14.5" rx="2" stroke="currentColor" stroke-width="1.25"/>
+          <rect x="3" y="3" width="5.5" height="5.5" rx="0.75" fill="var(--accent)"/>
+          <line x1="10.25" y1="3.5" x2="13" y2="3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="square"/>
+          <line x1="10.25" y1="6.5" x2="13" y2="6.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="square"/>
+          <line x1="3" y1="11.5" x2="13" y2="11.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="square"/>
+        </svg>
+        <span class="brand-name">AMSPaint</span>
+        <span class="brand-sep" aria-hidden="true">/</span>
+        <span class="brand-sub">STUDIO</span>
+        <span class="brand-ver">v1.6.0</span>
+      </div>
 
-        <div class="menu-sep"></div>
-
+      <div class="topbar-center" role="toolbar" aria-label="Project files">
         <input id="mesh-file-input" type="file" accept=".stl,.obj,.3mf,.ply,.off,.glb,.gltf" hidden>
-        <button id="btn-open-mesh" class="btn-menu" type="button" title="Open local .stl / .obj / .3mf / .ply / .glb / .gltf mesh">
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M1.5 2.5A1.5 1.5 0 0 1 3 1h3.2a1.5 1.5 0 0 1 1.06.44l.94.94H13a1.5 1.5 0 0 1 1.5 1.5v8.62A1.5 1.5 0 0 1 13 14H3a1.5 1.5 0 0 1-1.5-1.5V2.5Zm1.5-.3a.3.3 0 0 0-.3.3v10a.3.3 0 0 0 .3.3h10a.3.3 0 0 0 .3-.3V3.88a.3.3 0 0 0-.3-.3H7.7l-1.3-1.3a.3.3 0 0 0-.2-.08H3Z"/></svg>
+        <button id="btn-open-mesh" class="bar-btn" type="button" title="Open local .stl / .obj / .3mf / .ply / .glb / .gltf mesh">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M2 4.25A1.25 1.25 0 0 1 3.25 3h2.9l1.35 1.5h5.25A1.25 1.25 0 0 1 14 5.75v6a1.25 1.25 0 0 1-1.25 1.25h-9.5A1.25 1.25 0 0 1 2 11.75v-7.5Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
           <span>Open</span>
         </button>
 
         <label class="sample-picker" title="Load curated CC0 printable model">
           <span class="sample-label">Sample</span>
-          <select id="sample-select" aria-label="Load CC0 sample model">
-            <option value="">Loading...</option>
-          </select>
+          <span class="select-wrap sample-select-wrap">
+            <select id="sample-select" class="custom-select" aria-label="Load CC0 sample model">
+              <option value="">Loading...</option>
+            </select>
+            <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4.25 6.25L8 10l3.75-3.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </span>
         </label>
 
-        <div class="menu-sep"></div>
+        <span class="bar-divider" aria-hidden="true"></span>
 
         <input id="project-file-input" type="file" accept=".amspaint,.json" hidden>
-        <button id="btn-load-project" class="btn-menu" type="button" title="Load saved .amspaint session">Load Project</button>
-        <button id="btn-save-project" class="btn-menu" type="button" disabled title="Save current paint state as .amspaint">Save</button>
+        <button id="btn-load-project" class="bar-btn" type="button" title="Load saved .amspaint session">Load</button>
+        <button id="btn-save-project" class="bar-btn" type="button" disabled title="Save current paint state as .amspaint">Save</button>
       </div>
 
-      <div class="menubar-center">
-        <div class="model-spec" id="model-spec" title="Active mesh statistics">
-          <span id="mesh-badge" class="spec-name">No model</span>
-          <span class="spec-dot"></span>
-          <span id="meta-faces" class="mono">0 tris</span>
-          <span class="spec-dot"></span>
-          <span id="meta-dims" class="mono">0 x 0 x 0 mm</span>
-          <span id="meta-wt" class="spec-tag">--</span>
-          <span id="meta-color-src" class="spec-tag tex" hidden>UV Texture</span>
-        </div>
-      </div>
-
-      <div class="menubar-right">
-        <button id="btn-shortcuts" class="btn-icon" type="button" title="Keyboard shortcuts">?</button>
-        <button id="btn-export-3mf" class="btn-primary" type="button" disabled title="Export color-painted Bambu Studio / OrcaSlicer .3mf">
-          <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M8 1.5a.75.75 0 0 1 .75.75v6.44l2.22-2.22a.75.75 0 1 1 1.06 1.06l-3.5 3.5a.75.75 0 0 1-1.06 0l-3.5-3.5a.75.75 0 1 1 1.06-1.06l2.22 2.22V2.25A.75.75 0 0 1 8 1.5ZM2.5 11.75a.75.75 0 0 1 .75.75v.75c0 .14.11.25.25.25h9a.25.25 0 0 0 .25-.25v-.75a.75.75 0 0 1 1.5 0v.75A1.75 1.75 0 0 1 12.5 15h-9a1.75 1.75 0 0 1-1.75-1.75v-.75a.75.75 0 0 1 .75-.75Z"/></svg>
+      <div class="topbar-right">
+        <button id="btn-shortcuts" class="icon-btn" type="button" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+        <button id="btn-theme-toggle" class="icon-btn" type="button" aria-label="Switch light/dark theme" title="Switch light/dark theme">
+          <svg id="icon-sun" class="hidden" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 1.75v1.5M8 12.75v1.5M1.75 8h1.5M12.75 8h1.5M3.6 3.6l1.05 1.05M11.35 11.35l1.05 1.05M12.4 3.6l-1.05 1.05M4.65 11.35L3.6 12.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+          </svg>
+          <svg id="icon-moon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M12.75 9.9A5.25 5.25 0 0 1 6.1 3.25a5.5 5.5 0 1 0 6.65 6.65z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button id="btn-export-3mf" class="bar-btn bar-btn-primary" type="button" disabled title="Export color-painted Bambu Studio / OrcaSlicer .3mf">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 2.25v7.5m0 0-3-3m3 3 3-3M2.75 11.5v1a1.25 1.25 0 0 0 1.25 1.25h8a1.25 1.25 0 0 0 1.25-1.25v-1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
           <span>Export .3mf</span>
         </button>
       </div>
     </header>
 
-    <!-- Main Studio Workspace -->
-    <main class="workspace">
-      <!-- 3D Viewport Area -->
-      <section class="viewport-area" id="viewport-area" aria-label="3D Mesh Viewport">
-        <canvas id="viewport-canvas"></canvas>
-
-        <!-- Left Vertical CAD Tool Dock -->
-        <aside class="tool-dock" aria-label="Painting Tools">
-          <button class="dock-btn active" data-tool="select" type="button" title="Region Select & Inspect (V)">
-            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M4.5 2.5 16 10.2l-4.9 1.2-2.3 5-4.3-13.9Z"/></svg>
-            <span class="keycap">V</span>
-          </button>
-          <button class="dock-btn" data-tool="fill" type="button" title="Smart Fill by Crease Angle (F)">
-            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M8.7 2.8a1 1 0 0 1 1.4 0l5.6 5.6a1.5 1.5 0 0 1 0 2.12l-4.95 4.95a2.5 2.5 0 0 1-3.54 0L3.3 11.55a2.5 2.5 0 0 1 0-3.54l5.4-5.21Zm.7 2.12L5.1 9.2l5.2 5.2 4.3-4.3L9.4 4.92ZM16.5 13.5c.9 1.4 1.5 2.35 1.5 3.1a1.5 1.5 0 0 1-3 0c0-.75.6-1.7 1.5-3.1Z"/></svg>
-            <span class="keycap">F</span>
-          </button>
-          <button class="dock-btn" data-tool="brush" type="button" title="Sphere Brush (B)">
-            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M15.8 2.8a2 2 0 0 1 2.83 2.83l-7.1 7.1-2.83-2.83 7.1-7.1ZM7.4 11.1c1.3 0 2.4 1.05 2.4 2.35 0 1.85-1.5 3.55-4.55 3.55-1.15 0-2.05-.35-2.75-.95 1.1-.45 1.85-1.25 2.05-2.45.2-1.45 1.35-2.5 2.85-2.5Z"/></svg>
-            <span class="keycap">B</span>
-          </button>
-          <button class="dock-btn" data-tool="height" type="button" title="Height Range Paint (H)">
-            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true"><path fill="currentColor" d="M3 4.5h14V6H3V4.5Zm0 4.2h14v2.6H3V8.7Zm0 5.3h14v1.5H3V14Z"/></svg>
-            <span class="keycap">H</span>
-          </button>
-          <button class="dock-btn" data-tool="eyedropper" type="button" title="Eyedropper Pick Spool (I)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M13.9 2.6a2.3 2.3 0 0 1 3.25 3.25l-2.3 2.3 1.05 1.05-1.1 1.1-1.35-1.35-5.6 5.6-2.85.5.5-2.85 5.6-5.6-1.35-1.35 1.1-1.1 1.05 1.05 2.1-2.6ZM6.3 14.3l4.9-4.9-.9-.9-4.9 4.9-.2 1.1 1.1-.2Z"/></svg>
-            <span class="keycap">I</span>
-          </button>
-
-          <div class="dock-sep"></div>
-
-          <button id="btn-undo" class="dock-btn" type="button" disabled title="Undo (Ctrl+Z)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8.2 4.5 3.5 9.2l4.7 4.7v-3h4.2a3.3 3.3 0 0 1 0 6.6H11V19h1.4a4.8 4.8 0 0 0 0-9.6H8.2V4.5Z"/></svg>
-          </button>
-          <button id="btn-redo" class="dock-btn" type="button" disabled title="Redo (Ctrl+Y)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="m11.8 4.5 4.7 4.7-4.7 4.7v-3H7.6a3.3 3.3 0 0 0 0 6.6H9V19H7.6a4.8 4.8 0 0 1 0-9.6h4.2V4.5Z"/></svg>
-          </button>
-
-          <div class="dock-sep"></div>
-
-          <button id="btn-wireframe" class="dock-btn" type="button" title="Toggle Wireframe (W)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" d="m10 2.5 7 4v7l-7 4-7-4v-7l7-4Zm0 0v7.5m7-3.5-7 3.5-7-3.5m7 3.5v7.5"/></svg>
-          </button>
-          <button id="btn-turntable" class="dock-btn" type="button" title="Toggle Turntable (T)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M10 3a7 7 0 0 1 6.45 4.3l-1.4.57A5.5 5.5 0 0 0 4.5 10c0 .4.04.8.13 1.18l-1.46.34A7 7 0 0 1 10 3Zm5.5 7c0-.4-.04-.8-.13-1.18l1.46-.34A7 7 0 0 1 3.55 12.7l1.4-.57A5.5 5.5 0 0 0 15.5 10Z"/></svg>
-          </button>
-          <button id="btn-plate" class="dock-btn active" type="button" title="Toggle Build Plate (G)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.4" d="M3 13.5 10 17l7-3.5-7-3.5-7 3.5Zm3.5-1.75 7 3.5m-7 0 7-3.5"/></svg>
-          </button>
-          <button id="btn-reset-view" class="dock-btn" type="button" title="Reset Camera (R)">
-            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M4 4h4v1.5H5.5V8H4V4Zm8 0h4v4h-1.5V5.5H12V4ZM4 12h1.5v2.5H8V16H4v-4Zm10.5 2.5V12H16v4h-4v-1.5h2.5Z"/></svg>
-          </button>
-        </aside>
-
-        <!-- Contextual Top-Center Tool Options Bar -->
-        <div class="tool-options-bar" id="tool-options-bar">
-          <div class="quick-palette" id="quick-palette" title="Active paint filament bay (keys 1-9)"></div>
-
-          <div class="tool-sep"></div>
-
-          <div class="tool-ctx" data-for="select">
-            <span class="ctx-hint">Click face to inspect region. Hold <kbd>Alt</kbd>+Click to pick bay.</span>
-          </div>
-
-          <div class="tool-ctx" data-for="fill" hidden>
-            <label class="ctx-control">
-              <span>Crease Angle</span>
-              <input id="fill-angle" type="range" min="5" max="75" step="1" value="30">
-              <span id="fill-angle-val" class="mono">30&deg;</span>
-            </label>
-            <label class="ctx-check">
-              <input id="fill-same-color" type="checkbox">
-              <span>Same color only</span>
-            </label>
-          </div>
-
-          <div class="tool-ctx" data-for="brush" hidden>
-            <label class="ctx-control">
-              <span>Radius</span>
-              <input id="brush-radius" type="range" min="1" max="25" step="0.5" value="5">
-              <span id="brush-radius-val" class="mono">5.0 mm</span>
-            </label>
-            <span class="ctx-hint"><kbd>[</kbd> / <kbd>]</kbd> resize</span>
-          </div>
-
-          <div class="tool-ctx" data-for="height" hidden>
-            <label class="ctx-num">
-              <span>Z Min</span>
-              <input id="height-z-min" type="number" step="0.5" min="0" value="0.0">
-            </label>
-            <label class="ctx-num">
-              <span>Z Max</span>
-              <input id="height-z-max" type="number" step="0.5" min="0" value="10.0">
-            </label>
-            <button id="btn-apply-height" class="btn-mini-primary" type="button">Paint Band</button>
-          </div>
-
-          <div class="tool-ctx" data-for="eyedropper" hidden>
-            <span class="ctx-hint">Click any painted face to sample its AMS filament bay.</span>
-          </div>
-        </div>
-
-        <!-- Right-Edge Vertical Z-Layer Clipping Scrubber -->
-        <div class="clip-scrubber" id="clip-scrubber" title="Scrub Z layer cross-section">
-          <button id="btn-clip-reset" class="clip-reset" type="button" title="Reset Z clip to top">TOP</button>
-          <div class="clip-track-wrap">
-            <input id="clip-layer-range" class="clip-range" type="range" min="1" max="240" step="1" value="240" aria-label="Z-layer cross-section clip">
-          </div>
-          <div class="clip-readout mono">
-            <span id="clip-layer-val">L240</span>
-            <span id="clip-mm-val">48.0mm</span>
-          </div>
-        </div>
-
-        <!-- Bottom-Left Camera Quick Views -->
-        <div class="camera-pills" aria-label="Camera Presets">
-          <button id="cam-iso" type="button" class="cam-pill">ISO</button>
-          <button id="cam-top" type="button" class="cam-pill">TOP</button>
-          <button id="cam-front" type="button" class="cam-pill">FRONT</button>
-          <button id="cam-side" type="button" class="cam-pill">SIDE</button>
-        </div>
-
-        <!-- Bottom-Center Viewport Shading Mode -->
-        <div class="shading-mode-bar seg-group" id="shading-mode-bar" aria-label="Viewport Shading">
-          <button class="seg-btn active" data-shading="filaments" type="button">Filaments</button>
-          <button class="seg-btn" data-shading="regions" type="button">AI Regions</button>
-          <button class="seg-btn" data-shading="heatmap" type="button">Swap Heat</button>
-        </div>
-
-        <!-- Shortcuts Help Popover -->
-        <div class="shortcuts-popover" id="shortcuts-popover" hidden>
-          <div class="popover-head">
-            <span>Keyboard Shortcuts</span>
-            <button id="btn-close-shortcuts" type="button" class="btn-tiny">Close</button>
-          </div>
-          <div class="shortcut-grid">
-            <kbd>V</kbd><span>Region Select</span>
-            <kbd>F</kbd><span>Smart Fill</span>
-            <kbd>B</kbd><span>Sphere Brush</span>
-            <kbd>H</kbd><span>Height Range</span>
-            <kbd>I</kbd><span>Eyedropper Bay</span>
-            <kbd>1 - 9</kbd><span>Active Filament Bay</span>
-            <kbd>[ / ]</kbd><span>Brush Radius -/+</span>
-            <kbd>Ctrl+Z</kbd><span>Undo Paint</span>
-            <kbd>Ctrl+Y</kbd><span>Redo Paint</span>
-            <kbd>W</kbd><span>Wireframe Overlay</span>
-            <kbd>T</kbd><span>Turntable Spin</span>
-            <kbd>G</kbd><span>Build Plate</span>
-            <kbd>R</kbd><span>Reset Camera</span>
-          </div>
-        </div>
-
-        <!-- Drag & Drop Mesh Overlay -->
-        <div class="drag-overlay" id="drag-overlay" hidden>
-          <div class="drag-box">Drop .stl, .obj, .3mf, .ply, .glb/.gltf, or .amspaint to load</div>
-        </div>
-      </section>
-
-      <!-- Right Inspector Rail (320px) -->
-      <aside class="inspector-rail" aria-label="Studio Inspector">
-        <!-- Filaments Section -->
-        <details class="panel-section" open>
-          <summary>
-            <span>Filaments (AMS)</span>
-            <span id="spool-count-tag" class="summary-meta mono">4 bays</span>
-          </summary>
-          <div class="panel-body">
-            <div class="rack-toolbar">
-              <div class="seg-group" aria-label="Bay count">
-                <button class="seg-btn btn-rack-preset" data-slots="4" type="button">4</button>
-                <button class="seg-btn btn-rack-preset" data-slots="8" type="button">8</button>
-                <button class="seg-btn btn-rack-preset" data-slots="16" type="button">16</button>
+    <!-- Shell B Flush Split-Pane Workspace -->
+    <div class="studio-body">
+      <!-- Left Control Rail -->
+      <aside class="control-rail" aria-label="Studio Controls">
+        <div class="rail-scroll">
+          <!-- 01 / Filaments (AMS) -->
+          <details class="panel-section" open>
+            <summary>
+              <span class="sec-title">01 / FILAMENTS (AMS)</span>
+              <span id="spool-count-tag" class="summary-meta mono">4 bays</span>
+            </summary>
+            <div class="panel-body">
+              <div class="rack-toolbar">
+                <div class="seg-group" aria-label="Bay count">
+                  <button class="seg-btn btn-rack-preset" data-slots="4" type="button">4</button>
+                  <button class="seg-btn btn-rack-preset" data-slots="8" type="button">8</button>
+                  <button class="seg-btn btn-rack-preset" data-slots="16" type="button">16</button>
+                </div>
+                <div class="rack-actions">
+                  <button id="btn-add-spool" class="btn-tiny" type="button" title="Add spool">+Bay</button>
+                  <button id="btn-remove-spool" class="btn-tiny" type="button" title="Remove last spool">-Bay</button>
+                  <button id="btn-rack-presets" class="btn-tiny" type="button" title="Save or load named AMS rack presets">Presets</button>
+                </div>
               </div>
-              <div class="rack-actions">
-                <button id="btn-add-spool" class="btn-tiny" type="button" title="Add spool">+Bay</button>
-                <button id="btn-remove-spool" class="btn-tiny" type="button" title="Remove last spool">-Bay</button>
-                <button id="btn-rack-presets" class="btn-tiny" type="button" title="Save or load named AMS rack presets">Presets</button>
+              <div id="rack-popover" class="rack-popover" hidden>
+                <div class="rack-save-row">
+                  <input id="rack-preset-name" class="text-input" type="text" placeholder="Preset name (e.g. X1C Matte)">
+                  <button id="btn-save-rack" class="btn-mini-primary" type="button">Save</button>
+                </div>
+                <div id="rack-saved-list" class="rack-saved-list"></div>
               </div>
+              <button id="btn-auto-spools" class="btn-secondary btn-auto-spools" type="button" disabled title="Auto-pick Bambu filament presets from mesh UV texture or vertex colors">
+                Auto-Pick Spools from Texture
+              </button>
+              <div id="spool-list" class="spool-list"></div>
             </div>
-            <div id="rack-popover" class="rack-popover" hidden>
-              <div class="rack-save-row">
-                <input id="rack-preset-name" type="text" placeholder="Preset name (e.g. X1C Matte)">
-                <button id="btn-save-rack" class="btn-mini-primary" type="button">Save</button>
-              </div>
-              <div id="rack-saved-list" class="rack-saved-list"></div>
-            </div>
-            <button id="btn-auto-spools" class="btn-secondary btn-auto-spools" type="button" disabled title="Auto-pick Bambu filament presets from mesh UV texture or vertex colors">
-              Auto-Pick Spools from Texture
-            </button>
-            <div id="spool-list" class="spool-list"></div>
-          </div>
-        </details>
+          </details>
 
-        <!-- Auto-Paint Section -->
-        <details class="panel-section" open>
-          <summary>
-            <span>Auto-Paint</span>
-            <span id="autopaint-meta" class="summary-meta">Qwen3-VL</span>
-          </summary>
-          <div class="panel-body">
-            <div class="field-row">
-              <span class="field-label">Mode</span>
-              <div class="seg-group" id="paint-mode-group" aria-label="Paint engine mode">
-                <button class="seg-btn active" data-mode="ai" type="button">AI Clay</button>
-                <button class="seg-btn" data-mode="texture" type="button" id="btn-mode-texture" disabled title="Load a textured .glb/.gltf/.obj or vertex-colored .ply to enable Texture Quantize">Texture Quantize</button>
-              </div>
-            </div>
-
-            <div id="ai-mode-opts" class="mode-opts">
+          <!-- 02 / Auto-Paint -->
+          <details class="panel-section" id="auto-paint-section" open>
+            <summary>
+              <span class="sec-title">02 / AUTO-PAINT</span>
+              <span id="autopaint-meta" class="summary-meta mono">Qwen3-VL</span>
+            </summary>
+            <div class="panel-body">
               <div class="field-row">
-                <span class="field-label">Painter Engine</span>
-                <div class="seg-group" id="painter-engine-group" role="group" aria-label="AI painter engine">
-                  <button class="seg-btn active" data-engine="auto" type="button" aria-pressed="true" title="Holistic Qwen3-VL Set-of-Mark reasoning with part names">Qwen3-VL</button>
-                  <button class="seg-btn" data-engine="siglip" type="button" aria-pressed="false" title="Fast SigLIP crop scoring fallback">SigLIP</button>
+                <span class="field-label">Mode</span>
+                <div class="seg-group" id="paint-mode-group" aria-label="Paint engine mode">
+                  <button class="seg-btn active" data-mode="ai" type="button">AI Clay</button>
+                  <button class="seg-btn" data-mode="texture" type="button" id="btn-mode-texture" disabled title="Load a textured .glb/.gltf/.obj or vertex-colored .ply to enable Texture Quantize">Texture Quantize</button>
                 </div>
               </div>
 
-              <div class="field-row">
-                <label class="field-label" for="lifter-backend-select">3D Lifter</label>
-                <select id="lifter-backend-select" class="compact-select" aria-label="3D segmentation lifter">
-                  <option value="auto">Auto (best available)</option>
-                  <option value="sam2">SAM 2.1 (multi-view)</option>
-                  <option value="partfield">PartField (native 3D)</option>
-                  <option value="p3sam">P3-SAM (proposals)</option>
-                </select>
-              </div>
-
-              <div class="field-row">
-                <span class="field-label">Multi-View Quality</span>
-                <div class="seg-group" id="view-preset-group" role="group" aria-label="Multi-view render quality">
-                  <button class="seg-btn" data-views="8" type="button" aria-pressed="false">Fast 8</button>
-                  <button class="seg-btn active" data-views="16" type="button" aria-pressed="true">Std 16</button>
-                  <button class="seg-btn" data-views="24" type="button" aria-pressed="false">Hi 24</button>
+              <div id="ai-mode-opts" class="mode-opts">
+                <div class="field-row">
+                  <span class="field-label">Painter engine</span>
+                  <div class="seg-group" id="painter-engine-group" role="group" aria-label="AI painter engine">
+                    <button class="seg-btn active" data-engine="auto" type="button" aria-pressed="true" title="Holistic Qwen3-VL Set-of-Mark reasoning with part names">Qwen3-VL</button>
+                    <button class="seg-btn" data-engine="siglip" type="button" aria-pressed="false" title="Fast SigLIP crop scoring fallback">SigLIP</button>
+                  </div>
                 </div>
-              </div>
 
-              <div class="field-row">
+                <div class="field-row">
+                  <label class="field-label" for="lifter-backend-select">3D lifter</label>
+                  <div class="select-wrap select-wrap-compact">
+                    <select id="lifter-backend-select" class="custom-select" aria-label="3D segmentation lifter">
+                      <option value="auto">Auto (best available)</option>
+                      <option value="sam2">SAM 2.1 (multi-view)</option>
+                      <option value="partfield">PartField (native 3D)</option>
+                      <option value="p3sam">P3-SAM (proposals)</option>
+                    </select>
+                    <svg class="select-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M4.25 6.25L8 10l3.75-3.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                    </svg>
+                  </div>
+                </div>
+
+                <div class="field-row">
+                  <span class="field-label">Multi-view quality</span>
+                  <div class="seg-group" id="view-preset-group" role="group" aria-label="Multi-view render quality">
+                    <button class="seg-btn" data-views="8" type="button" aria-pressed="false">Fast 8</button>
+                    <button class="seg-btn active" data-views="16" type="button" aria-pressed="true">Std 16</button>
+                    <button class="seg-btn" data-views="24" type="button" aria-pressed="false">Hi 24</button>
+                  </div>
+                </div>
+
                 <label class="switch-row" for="chk-auto-symmetry">
-                  <span class="field-label">Symmetry Lock (Auto Mirror)</span>
-                  <input id="chk-auto-symmetry" type="checkbox" checked>
+                  <span class="switch-copy">
+                    <span class="switch-title">Symmetry lock (auto mirror)</span>
+                  </span>
+                  <span class="sw-control">
+                    <input id="chk-auto-symmetry" class="sw-input" type="checkbox" checked>
+                    <span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>
+                  </span>
+                </label>
+
+                <input id="paint-style-prompt" class="text-input style-prompt-input" type="text" maxlength="500" placeholder="Optional style (e.g. classic red tugboat) · /" aria-label="Optional overall style hint">
+              </div>
+
+              <div id="texture-mode-opts" class="mode-opts" hidden>
+                <label class="switch-row" for="chk-subdivide-edges">
+                  <span class="switch-copy">
+                    <span class="switch-title">Subdivide sharp color edges</span>
+                    <span class="switch-sub">Manifold conformal 1-to-4 edge refinement</span>
+                  </span>
+                  <span class="sw-control">
+                    <input id="chk-subdivide-edges" class="sw-input" type="checkbox" checked>
+                    <span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>
+                  </span>
+                </label>
+                <div id="texture-source-note" class="tex-note mono">CPU CIEDE2000 matching · no GPU required</div>
+              </div>
+            </div>
+          </details>
+
+          <!-- 03 / Purge & Swaps Optimizer -->
+          <details class="panel-section" open>
+            <summary>
+              <span class="sec-title">03 / PURGE &amp; SWAPS</span>
+              <span id="opt-summary-tag" class="summary-meta mono">0 saved</span>
+            </summary>
+            <div class="panel-body">
+              <div class="kpi-strip">
+                <div class="kpi-box">
+                  <span class="kpi-label">Swaps</span>
+                  <span id="kpi-swaps" class="kpi-val mono">0</span>
+                </div>
+                <div class="kpi-box">
+                  <span class="kpi-label">Purge waste</span>
+                  <span id="kpi-purge" class="kpi-val mono">0.0 g</span>
+                </div>
+                <div class="kpi-box">
+                  <span class="kpi-label">Time saved</span>
+                  <span id="kpi-time" class="kpi-val kpi-ok mono">0m</span>
+                </div>
+              </div>
+
+              <div class="histogram-card">
+                <div class="hist-header">
+                  <span>Layer swap density</span>
+                  <span id="hist-hover-readout" class="mono">Hover layers</span>
+                </div>
+                <canvas id="swap-histogram" width="310" height="58"></canvas>
+              </div>
+
+              <label class="slider-field">
+                <div class="slider-top">
+                  <span>Purge vs detail</span>
+                  <span id="slider-purge-val" class="mono">15%</span>
+                </div>
+                <input id="slider-purge" type="range" min="0" max="100" step="1" value="15">
+                <div class="slider-ends">
+                  <span>Full detail</span>
+                  <span>Min purge</span>
+                </div>
+              </label>
+
+              <div class="split-sliders">
+                <label class="slider-field">
+                  <div class="slider-top">
+                    <span>Layer</span>
+                    <span id="layer-height-val" class="mono">0.20mm</span>
+                  </div>
+                  <input id="slider-layer-height" type="range" min="0.08" max="0.32" step="0.04" value="0.20">
+                </label>
+
+                <label class="slider-field">
+                  <div class="slider-top">
+                    <span>Min island</span>
+                    <span id="min-faces-val" class="mono">12</span>
+                  </div>
+                  <input id="slider-min-faces" type="range" min="0" max="100" step="2" value="12">
                 </label>
               </div>
 
-              <input id="paint-style-prompt" class="style-prompt-input" type="text" maxlength="500" placeholder="Optional style (e.g. classic red tugboat)" aria-label="Optional overall style hint">
-            </div>
-
-            <div id="texture-mode-opts" class="mode-opts" hidden>
-              <label class="tex-check">
-                <input id="chk-subdivide-edges" type="checkbox" checked>
-                <span>Subdivide sharp color edges (manifold)</span>
+              <label class="slider-field">
+                <div class="slider-top">
+                  <span>Flush / swap</span>
+                  <span id="flush-grams-val" class="mono">0.45 g</span>
+                </div>
+                <input id="slider-flush-grams" type="range" min="0.20" max="1.50" step="0.05" value="0.45">
               </label>
-              <div id="texture-source-note" class="tex-note">CPU CIEDE2000 matching · no GPU required</div>
-            </div>
 
-            <div class="paint-action-row">
-              <button id="btn-auto-paint" class="btn-primary" type="button" disabled>
-                Auto-Paint Mesh
-              </button>
-              <button id="btn-recolorize" class="btn-secondary" type="button" disabled title="Re-assign colors cleanly using existing 3D parts (~6s)">
-                Re-Colorize
-              </button>
-            </div>
-
-            <div id="paint-progress-wrap" class="progress-wrap" hidden>
-              <div class="progress-track">
-                <div id="paint-progress-bar" class="progress-fill"></div>
+              <div class="usage-card" id="usage-card">
+                <div class="hist-header">
+                  <span>Filament usage</span>
+                  <span class="mono">Merge / Drop</span>
+                </div>
+                <div id="spool-usage-list" class="spool-usage-list"></div>
               </div>
-              <div id="paint-status-msg" class="progress-text">Queued...</div>
+
+              <button id="btn-reset-raw" class="btn-secondary full-width" type="button" disabled>
+                Reset Raw AI Assignment
+              </button>
             </div>
+          </details>
+
+          <!-- 04 / Asymmetric Flush Matrix -->
+          <details class="panel-section" id="flush-matrix-section">
+            <summary>
+              <span class="sec-title">04 / FLUSH MATRIX</span>
+              <span id="flush-matrix-summary-tag" class="summary-meta mono">1.00x · 0.0 g</span>
+            </summary>
+            <div class="panel-body">
+              <label class="slider-field">
+                <div class="slider-top">
+                  <span>Flush multiplier</span>
+                  <span id="flush-multiplier-val" class="mono">1.00x</span>
+                </div>
+                <input id="slider-flush-multiplier" type="range" min="0.30" max="1.50" step="0.05" value="1.00">
+                <div class="slider-ends">
+                  <span>0.30x lean</span>
+                  <span>1.50x safe</span>
+                </div>
+              </label>
+
+              <div class="field-row">
+                <span class="field-label">Color metric</span>
+                <div class="seg-group" id="flush-metric-group" role="group" aria-label="Flush matrix CIE metric">
+                  <button class="seg-btn active" data-metric="ciede2000" type="button" aria-pressed="true">CIEDE2000</button>
+                  <button class="seg-btn" data-metric="cie76" type="button" aria-pressed="false">CIE76</button>
+                </div>
+              </div>
+
+              <div class="flush-readout-card">
+                <div class="flush-readout-row">
+                  <span class="flush-readout-label">Held-Karp purge</span>
+                  <span id="flush-asymmetric-readout" class="mono">0.0 g (0 mm&sup3;)</span>
+                </div>
+                <div class="flush-readout-row flush-readout-sub">
+                  <span id="flush-tsp-savings" class="mono">TSP saved 0.0%</span>
+                  <button id="btn-flush-reset" class="btn-tiny" type="button" hidden>Reset Override</button>
+                </div>
+              </div>
+
+              <div class="flush-matrix-wrap">
+                <div id="flush-matrix-grid" class="flush-matrix-grid" aria-label="Asymmetric flush volume matrix"></div>
+              </div>
+              <div class="tex-note">Row &rarr; column purge volume (mm&sup3;). Dark &rarr; light requires more flush.</div>
+            </div>
+          </details>
+
+          <!-- 05 / Parts & Inspector -->
+          <details class="panel-section" open>
+            <summary>
+              <span class="sec-title">05 / PARTS &amp; INSPECTOR</span>
+              <span id="region-summary-tag" class="summary-meta mono">--</span>
+            </summary>
+            <div class="panel-body">
+              <div id="detected-object-banner" class="detected-banner" hidden></div>
+              <ul id="parts-list" class="parts-list" hidden aria-label="Detected 3D parts"></ul>
+              <div id="region-info" class="region-info">Click any triangle in Select mode or hover a detected part above to inspect and recolor.</div>
+              <div id="region-recolor-strip" class="recolor-strip" hidden></div>
+              <div id="siglip-bars" class="siglip-bars"></div>
+            </div>
+          </details>
+        </div>
+
+        <!-- Sticky Rail Footer with Primary Action -->
+        <div class="rail-footer">
+          <div id="paint-progress-wrap" class="progress-wrap" hidden>
+            <div class="progress-track">
+              <div id="paint-progress-bar" class="progress-fill"></div>
+            </div>
+            <div id="paint-status-msg" class="progress-text mono">Queued...</div>
           </div>
-        </details>
 
-        <!-- Purge & Swaps Optimizer Section -->
-        <details class="panel-section" open>
-          <summary>
-            <span>Purge &amp; Swaps</span>
-            <span id="opt-summary-tag" class="summary-meta mono">0 saved</span>
-          </summary>
-          <div class="panel-body">
-            <div class="kpi-strip">
-              <div class="kpi-box">
-                <span class="kpi-label">Swaps</span>
-                <span id="kpi-swaps" class="kpi-val mono">0</span>
-              </div>
-              <div class="kpi-box">
-                <span class="kpi-label">Purge Waste</span>
-                <span id="kpi-purge" class="kpi-val mono">0.0 g</span>
-              </div>
-              <div class="kpi-box">
-                <span class="kpi-label">Time Saved</span>
-                <span id="kpi-time" class="kpi-val kpi-green mono">0m</span>
-              </div>
-            </div>
-
-            <div class="histogram-card">
-              <div class="hist-header">
-                <span>Layer Swap Density</span>
-                <span id="hist-hover-readout" class="mono">Hover layers</span>
-              </div>
-              <canvas id="swap-histogram" width="284" height="58"></canvas>
-            </div>
-
-            <label class="slider-field">
-              <div class="slider-top">
-                <span>Purge vs Detail</span>
-                <span id="slider-purge-val" class="mono">15%</span>
-              </div>
-              <input id="slider-purge" type="range" min="0" max="100" step="1" value="15">
-              <div class="slider-ends">
-                <span>Full Detail</span>
-                <span>Min Purge</span>
-              </div>
-            </label>
-
-            <div class="split-sliders">
-              <label class="slider-field">
-                <div class="slider-top">
-                  <span>Layer</span>
-                  <span id="layer-height-val" class="mono">0.20mm</span>
-                </div>
-                <input id="slider-layer-height" type="range" min="0.08" max="0.32" step="0.04" value="0.20">
-              </label>
-
-              <label class="slider-field">
-                <div class="slider-top">
-                  <span>Min Island</span>
-                  <span id="min-faces-val" class="mono">12</span>
-                </div>
-                <input id="slider-min-faces" type="range" min="0" max="100" step="2" value="12">
-              </label>
-            </div>
-
-            <label class="slider-field">
-              <div class="slider-top">
-                <span>Flush / Swap</span>
-                <span id="flush-grams-val" class="mono">0.45 g</span>
-              </div>
-              <input id="slider-flush-grams" type="range" min="0.20" max="1.50" step="0.05" value="0.45">
-            </label>
-
-            <div class="usage-card" id="usage-card">
-              <div class="hist-header">
-                <span>Filament Usage</span>
-                <span class="mono">Merge / Drop</span>
-              </div>
-              <div id="spool-usage-list" class="spool-usage-list"></div>
-            </div>
-
-            <button id="btn-reset-raw" class="btn-secondary full-width" type="button" disabled>
-              Reset Raw AI Assignment
+          <div class="paint-action-row">
+            <button id="btn-auto-paint" class="cta-btn" type="button" disabled title="Run Auto-Paint (Ctrl+Enter)">
+              Auto-Paint Mesh
+            </button>
+            <button id="btn-recolorize" class="btn-secondary" type="button" disabled title="Re-assign colors cleanly using existing 3D parts (~6s)">
+              Re-Colorize
             </button>
           </div>
-        </details>
 
-        <!-- Asymmetric Flush Matrix Section -->
-        <details class="panel-section" id="flush-matrix-section">
-          <summary>
-            <span>Flush Matrix</span>
-            <span id="flush-matrix-summary-tag" class="summary-meta mono">1.00x &middot; 0.0 g</span>
-          </summary>
-          <div class="panel-body">
-            <label class="slider-field">
-              <div class="slider-top">
-                <span>Flush Multiplier</span>
-                <span id="flush-multiplier-val" class="mono">1.00x</span>
-              </div>
-              <input id="slider-flush-multiplier" type="range" min="0.30" max="1.50" step="0.05" value="1.00">
-              <div class="slider-ends">
-                <span>0.30x Lean</span>
-                <span>1.50x Safe</span>
-              </div>
-            </label>
-
-            <div class="field-row">
-              <span class="field-label">Color Metric</span>
-              <div class="seg-group" id="flush-metric-group" role="group" aria-label="Flush matrix CIE metric">
-                <button class="seg-btn active" data-metric="ciede2000" type="button" aria-pressed="true">CIEDE2000</button>
-                <button class="seg-btn" data-metric="cie76" type="button" aria-pressed="false">CIE76</button>
-              </div>
-            </div>
-
-            <div class="flush-readout-card">
-              <div class="flush-readout-row">
-                <span class="flush-readout-label">Held-Karp Purge</span>
-                <span id="flush-asymmetric-readout" class="mono">0.0 g (0 mm&sup3;)</span>
-              </div>
-              <div class="flush-readout-row flush-readout-sub">
-                <span id="flush-tsp-savings" class="mono">TSP saved 0.0%</span>
-                <button id="btn-flush-reset" class="btn-tiny" type="button" hidden>Reset Override</button>
-              </div>
-            </div>
-
-            <div class="flush-matrix-wrap">
-              <div id="flush-matrix-grid" class="flush-matrix-grid" aria-label="Asymmetric flush volume matrix"></div>
-            </div>
-            <div class="tex-note">Row &rarr; column purge volume (mm&sup3;). Dark &rarr; light requires more flush.</div>
+          <div class="rail-caption">
+            <span>Booyaka101 · 100% local</span>
+            <span class="mono">Ctrl+Enter</span>
           </div>
-        </details>
-
-        <!-- Parts & Region Inspector Section -->
-        <details class="panel-section" open>
-          <summary>
-            <span>Parts &amp; Inspector</span>
-            <span id="region-summary-tag" class="summary-meta mono">--</span>
-          </summary>
-          <div class="panel-body">
-            <div id="detected-object-banner" class="detected-banner" hidden></div>
-            <ul id="parts-list" class="parts-list" hidden aria-label="Detected 3D parts"></ul>
-            <div id="region-info" class="region-info">Click any triangle in Select mode or hover a detected part above to inspect and recolor.</div>
-            <div id="region-recolor-strip" class="recolor-strip" hidden></div>
-            <div id="siglip-bars" class="siglip-bars"></div>
-          </div>
-        </details>
+        </div>
       </aside>
-    </main>
 
-    <!-- Bottom Desktop Status Bar (26px) -->
+      <!-- Right Studio Stage -->
+      <main class="studio-stage">
+        <!-- Inline Hairline Metric Ledger -->
+        <div class="metric-bar" id="model-spec" aria-label="Active model and print metrics">
+          <div class="metric-ledger">
+            <span class="metric-seg">
+              <span class="metric-k">MODEL</span>
+              <span id="mesh-badge" class="metric-v metric-name">No model</span>
+            </span>
+            <span class="metric-seg">
+              <span class="metric-k">TRIS</span>
+              <span id="meta-faces" class="metric-v">0 tris</span>
+            </span>
+            <span class="metric-seg">
+              <span class="metric-k">DIMS</span>
+              <span id="meta-dims" class="metric-v">0 x 0 x 0 mm</span>
+            </span>
+            <span class="metric-seg">
+              <span class="metric-k">BAYS</span>
+              <span id="ledger-bays" class="metric-v">4</span>
+            </span>
+            <span class="metric-seg">
+              <span class="metric-k">SWAPS</span>
+              <span id="ledger-swaps" class="metric-v">0</span>
+            </span>
+            <span class="metric-seg">
+              <span class="metric-k">PURGE</span>
+              <span id="ledger-purge" class="metric-v">0.0 g</span>
+            </span>
+            <span class="metric-seg">
+              <span class="metric-k">SAVED</span>
+              <span id="ledger-saved" class="metric-v metric-ok">0s</span>
+            </span>
+          </div>
+          <div class="metric-tags">
+            <span id="meta-wt" class="spec-tag">--</span>
+            <span id="meta-color-src" class="spec-tag tex" hidden>UV Texture</span>
+          </div>
+        </div>
+
+        <!-- 3D Viewport Area (Neutral Backdrop) -->
+        <section class="viewport-area" id="viewport-area" aria-label="3D Mesh Viewport">
+          <canvas id="viewport-canvas"></canvas>
+
+          <!-- Left Vertical CAD Tool Dock -->
+          <aside class="tool-dock" aria-label="Painting Tools">
+            <button class="dock-btn active" data-tool="select" type="button" title="Region Select & Inspect (V)">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="M5 3.25 15.25 10l-4.6 1.15L8.4 15.75 5 3.25Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
+              <span class="keycap">V</span>
+            </button>
+            <button class="dock-btn" data-tool="fill" type="button" title="Smart Fill by Crease Angle (F)">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="M8.75 3.75 13.75 8.75a1.4 1.4 0 0 1 0 2l-4.2 4.2a2 2 0 0 1-2.83 0L3.55 11.78a2 2 0 0 1 0-2.83l5.2-5.2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                <path d="M15.75 13c.7.95 1.25 1.75 1.25 2.4a1.25 1.25 0 1 1-2.5 0c0-.65.55-1.45 1.25-2.4Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
+              <span class="keycap">F</span>
+            </button>
+            <button class="dock-btn" data-tool="brush" type="button" title="Sphere Brush (B)">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="m14.2 3.4 2.4 2.4a1.2 1.2 0 0 1 0 1.7l-5.8 5.8-3.4-3.4 5.8-5.8a1.2 1.2 0 0 1 1 0Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+                <path d="M7.4 10.6c1.1 0 2 .9 2 2 0 2.15-1.5 3.65-4.4 3.65-.95 0-1.65-.3-2.15-.75.9-.35 1.45-1.05 1.65-2.1.2-1.6 1.35-2.8 2.9-2.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+              </svg>
+              <span class="keycap">B</span>
+            </button>
+            <button class="dock-btn" data-tool="height" type="button" title="Height Range Paint (H)">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="M3.5 5h13M3.5 10h13M3.5 15h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                <rect x="6" y="8" width="8" height="4" rx="1" stroke="var(--accent)" stroke-width="1.4"/>
+              </svg>
+              <span class="keycap">H</span>
+            </button>
+            <button class="dock-btn" data-tool="eyedropper" type="button" title="Eyedropper Pick Spool (I)">
+              <svg viewBox="0 0 20 20" width="16" height="16" fill="none" aria-hidden="true">
+                <path d="m13.6 3.4 3 3-2 2-3-3 2-2ZM11.6 5.4l-6.35 6.35-.75 3.75 3.75-.75 6.35-6.35" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span class="keycap">I</span>
+            </button>
+
+            <div class="dock-sep"></div>
+
+            <button id="btn-undo" class="dock-btn" type="button" disabled title="Undo (Ctrl+Z)">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                <path d="M7.5 5 4 8.5 7.5 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M4.5 8.5H12a3.5 3.5 0 0 1 0 7H9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+            </button>
+            <button id="btn-redo" class="dock-btn" type="button" disabled title="Redo (Ctrl+Y)">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                <path d="M12.5 5 16 8.5 12.5 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                <path d="M15.5 8.5H8a3.5 3.5 0 0 0 0 7h2.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              </svg>
+            </button>
+
+            <div class="dock-sep"></div>
+
+            <button id="btn-wireframe" class="dock-btn" type="button" title="Toggle Wireframe (W)">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                <path d="m10 2.75 6.5 3.75v7L10 17.25 3.5 13.5v-7L10 2.75Zm0 0V10m6.5-3.5L10 10 3.5 6.5M10 10v7.25" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button id="btn-turntable" class="dock-btn" type="button" title="Toggle Turntable (T)">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                <path d="M15.5 10a5.5 5.5 0 1 1-1.6-3.89" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+                <path d="M14.25 3.5v3h-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button id="btn-plate" class="dock-btn active" type="button" title="Toggle Build Plate (G)">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                <path d="M3 12.75 10 16.5l7-3.75L10 9l-7 3.75ZM6.5 10.9l7 3.7m-7 0 7-3.7" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button id="btn-reset-view" class="dock-btn" type="button" title="Reset Camera (R)">
+              <svg viewBox="0 0 20 20" width="15" height="15" fill="none" aria-hidden="true">
+                <path d="M4 7.5V4h3.5M12.5 4H16v3.5M16 12.5V16h-3.5M7.5 16H4v-3.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </aside>
+
+          <!-- Contextual Top-Center Tool Options Bar -->
+          <div class="tool-options-bar" id="tool-options-bar">
+            <div class="quick-palette" id="quick-palette" title="Active paint filament bay (keys 1-9)"></div>
+
+            <div class="tool-sep"></div>
+
+            <div class="tool-ctx" data-for="select">
+              <span class="ctx-hint">Click face to inspect region. Hold <kbd>Alt</kbd>+Click to pick bay.</span>
+            </div>
+
+            <div class="tool-ctx" data-for="fill" hidden>
+              <label class="ctx-control">
+                <span>Crease angle</span>
+                <input id="fill-angle" type="range" min="5" max="75" step="1" value="30">
+                <span id="fill-angle-val" class="mono">30&deg;</span>
+              </label>
+              <label class="ctx-check" for="fill-same-color">
+                <span class="sw-control sw-compact">
+                  <input id="fill-same-color" class="sw-input" type="checkbox">
+                  <span class="sw-track" aria-hidden="true"><span class="sw-thumb"></span></span>
+                </span>
+                <span>Same color only</span>
+              </label>
+            </div>
+
+            <div class="tool-ctx" data-for="brush" hidden>
+              <label class="ctx-control">
+                <span>Radius</span>
+                <input id="brush-radius" type="range" min="1" max="25" step="0.5" value="5">
+                <span id="brush-radius-val" class="mono">5.0 mm</span>
+              </label>
+              <span class="ctx-hint"><kbd>[</kbd> / <kbd>]</kbd> resize</span>
+            </div>
+
+            <div class="tool-ctx" data-for="height" hidden>
+              <label class="ctx-num">
+                <span>Z min</span>
+                <input id="height-z-min" type="number" step="0.5" min="0" value="0.0">
+              </label>
+              <label class="ctx-num">
+                <span>Z max</span>
+                <input id="height-z-max" type="number" step="0.5" min="0" value="10.0">
+              </label>
+              <button id="btn-apply-height" class="btn-mini-primary" type="button">Paint Band</button>
+            </div>
+
+            <div class="tool-ctx" data-for="eyedropper" hidden>
+              <span class="ctx-hint">Click any painted face to sample its AMS filament bay.</span>
+            </div>
+          </div>
+
+          <!-- Right-Edge Vertical Z-Layer Clipping Scrubber -->
+          <div class="clip-scrubber" id="clip-scrubber" title="Scrub Z layer cross-section">
+            <button id="btn-clip-reset" class="clip-reset" type="button" title="Reset Z clip to top">TOP</button>
+            <div class="clip-track-wrap">
+              <input id="clip-layer-range" class="clip-range" type="range" min="1" max="240" step="1" value="240" aria-label="Z-layer cross-section clip">
+            </div>
+            <div class="clip-readout mono">
+              <span id="clip-layer-val">L240</span>
+              <span id="clip-mm-val">48.0mm</span>
+            </div>
+          </div>
+
+          <!-- Bottom-Left Camera Quick Views -->
+          <div class="camera-pills" aria-label="Camera Presets">
+            <button id="cam-iso" type="button" class="cam-pill">ISO</button>
+            <button id="cam-top" type="button" class="cam-pill">TOP</button>
+            <button id="cam-front" type="button" class="cam-pill">FRONT</button>
+            <button id="cam-side" type="button" class="cam-pill">SIDE</button>
+          </div>
+
+          <!-- Bottom-Center Viewport Shading Mode -->
+          <div class="shading-mode-bar seg-group" id="shading-mode-bar" aria-label="Viewport Shading">
+            <button class="seg-btn active" data-shading="filaments" type="button">Filaments</button>
+            <button class="seg-btn" data-shading="regions" type="button">AI Regions</button>
+            <button class="seg-btn" data-shading="heatmap" type="button">Swap Heat</button>
+          </div>
+
+          <!-- Shortcuts Help Popover -->
+          <div class="shortcuts-popover" id="shortcuts-popover" role="dialog" aria-label="Keyboard shortcuts" hidden>
+            <div class="popover-head">
+              <span>Keyboard shortcuts</span>
+              <button id="btn-close-shortcuts" type="button" class="btn-tiny">Close</button>
+            </div>
+            <div class="shortcut-grid">
+              <kbd>Ctrl+Enter</kbd><span>Auto-Paint / Quantize</span>
+              <kbd>/</kbd><span>Focus style or prompt</span>
+              <kbd>?</kbd><span>Toggle shortcuts</span>
+              <kbd>Esc</kbd><span>Close popovers</span>
+              <kbd>V</kbd><span>Region Select</span>
+              <kbd>F</kbd><span>Smart Fill</span>
+              <kbd>B</kbd><span>Sphere Brush</span>
+              <kbd>H</kbd><span>Height Range</span>
+              <kbd>I</kbd><span>Eyedropper Bay</span>
+              <kbd>1 - 9</kbd><span>Active Filament Bay</span>
+              <kbd>[ / ]</kbd><span>Brush Radius -/+</span>
+              <kbd>Ctrl+Z</kbd><span>Undo Paint</span>
+              <kbd>Ctrl+Y</kbd><span>Redo Paint</span>
+              <kbd>W</kbd><span>Wireframe Overlay</span>
+              <kbd>T</kbd><span>Turntable Spin</span>
+              <kbd>G</kbd><span>Build Plate</span>
+              <kbd>R</kbd><span>Reset Camera</span>
+            </div>
+          </div>
+
+          <!-- Drag & Drop Mesh Overlay -->
+          <div class="drag-overlay" id="drag-overlay" hidden>
+            <div class="drag-box">Drop .stl, .obj, .3mf, .ply, .glb/.gltf, or .amspaint to load</div>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <!-- Bottom Studio Status Bar (26px) -->
     <footer class="statusbar">
       <div class="status-left">
         <span class="status-item">
@@ -510,6 +631,6 @@
   <!-- Toast Stack -->
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script type="module" src="/static/app.js?v=10"></script>
+  <script type="module" src="/static/app.js?v=11"></script>
 </body>
 </html>

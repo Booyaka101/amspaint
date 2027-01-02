@@ -84,11 +84,19 @@ const el = {
   btnShortcuts: document.getElementById('btn-shortcuts'),
   btnCloseShortcuts: document.getElementById('btn-close-shortcuts'),
   shortcutsPopover: document.getElementById('shortcuts-popover'),
+  btnThemeToggle: document.getElementById('btn-theme-toggle'),
+  iconSun: document.getElementById('icon-sun'),
+  iconMoon: document.getElementById('icon-moon'),
+  autoPaintSection: document.getElementById('auto-paint-section'),
   meshBadge: document.getElementById('mesh-badge'),
   metaFaces: document.getElementById('meta-faces'),
   metaDims: document.getElementById('meta-dims'),
   metaWt: document.getElementById('meta-wt'),
   metaColorSrc: document.getElementById('meta-color-src'),
+  ledgerBays: document.getElementById('ledger-bays'),
+  ledgerSwaps: document.getElementById('ledger-swaps'),
+  ledgerPurge: document.getElementById('ledger-purge'),
+  ledgerSaved: document.getElementById('ledger-saved'),
   viewportArea: document.getElementById('viewport-area'),
   canvas: document.getElementById('viewport-canvas'),
   dragOverlay: document.getElementById('drag-overlay'),
@@ -277,11 +285,83 @@ function formatDuration(sec) {
 }
 
 // ------------------------------------------------------------------
+// Theme Sync (booyaka:theme + same-origin postMessage + 3D backdrop)
+// ------------------------------------------------------------------
+
+function readStorage(key) {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writeStorage(key, val) {
+  try {
+    window.localStorage.setItem(key, val);
+  } catch {
+    /* ignore */
+  }
+}
+
+function currentTheme() {
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === 'dark' || explicit === 'light') return explicit;
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function cssVar(name, fallback) {
+  const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  return v || fallback;
+}
+
+function broadcastTheme(theme) {
+  document.querySelectorAll('iframe').forEach((frame) => {
+    if (frame.contentWindow) {
+      try {
+        frame.contentWindow.postMessage({ type: 'booyaka:theme', theme }, window.location.origin);
+      } catch {
+        /* ignore */
+      }
+    }
+  });
+  if (window.parent && window.parent !== window) {
+    try {
+      window.parent.postMessage({ type: 'booyaka:theme', theme }, window.location.origin);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function syncThemeUI() {
+  const dark = currentTheme() === 'dark';
+  if (el.iconSun) el.iconSun.classList.toggle('hidden', !dark);
+  if (el.iconMoon) el.iconMoon.classList.toggle('hidden', dark);
+  if (el.btnThemeToggle) {
+    el.btnThemeToggle.title = dark ? 'Switch to Pure Paper (light)' : 'Switch to Crisp Obsidian (dark)';
+  }
+}
+
+function applyTheme(theme, { persist = true, broadcast = true } = {}) {
+  if (theme !== 'dark' && theme !== 'light') return;
+  document.documentElement.dataset.theme = theme;
+  if (persist) writeStorage('booyaka:theme', theme);
+  syncThemeUI();
+  applySceneTheme();
+  if (state.lastSwapSummary) {
+    renderSwapHistogram(state.lastSwapSummary);
+  }
+  if (broadcast) broadcastTheme(theme);
+}
+
+// ------------------------------------------------------------------
 // Three.js Z-Up Studio Viewport (PEI Plate + Softbox IBL + PLA Shading)
 // ------------------------------------------------------------------
 
 let renderer;
 let scene;
+let hemiLight;
 let camera;
 let controls;
 let meshGroup;
@@ -297,10 +377,29 @@ const zUnit = new THREE.Vector3(0, 0, 1);
 const _tmpNormal = new THREE.Vector3();
 const _tmpPos = new THREE.Vector3();
 
+function applySceneTheme() {
+  if (!scene) return;
+  const dark = currentTheme() === 'dark';
+  const accentHex = dark ? 0xf06a43 : 0xd94e2a;
+  const accentHoverHex = dark ? 0xf5805d : 0xc2411f;
+  scene.background = new THREE.Color(dark ? 0x111113 : 0xebebee);
+  if (hemiLight) {
+    hemiLight.groundColor.setHex(dark ? 0x242427 : 0x45454a);
+  }
+  if (cursorRing && cursorRing.material) {
+    cursorRing.material.color.setHex(accentHex);
+  }
+  if (heightBandGroup && heightBandGroup.userData) {
+    const { bot, box } = heightBandGroup.userData;
+    if (bot && bot.material) bot.material.color.setHex(accentHex);
+    if (box && box.material) box.material.color.setHex(accentHoverHex);
+  }
+}
+
 function createStudioEnvironment(webglRenderer) {
   const pmrem = new THREE.PMREMGenerator(webglRenderer);
   const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color(0x1f2126);
+  envScene.background = new THREE.Color(0x1f1f23);
 
   const addPanel = (color, intensity, pos, scale) => {
     const geom = new THREE.PlaneGeometry(1, 1);
@@ -316,9 +415,9 @@ function createStudioEnvironment(webglRenderer) {
   };
 
   addPanel(0xffffff, 2.4, [0, 0, 14], [18, 18]);
-  addPanel(0xdbe8ff, 1.4, [-14, -8, 6], [12, 10]);
-  addPanel(0xfff1de, 1.3, [14, 10, 5], [12, 10]);
-  addPanel(0x525866, 0.8, [0, 16, 2], [20, 8]);
+  addPanel(0xf0f0f2, 1.4, [-14, -8, 6], [12, 10]);
+  addPanel(0xfff5ec, 1.25, [14, 10, 5], [12, 10]);
+  addPanel(0x525256, 0.8, [0, 16, 2], [20, 8]);
 
   const rt = pmrem.fromScene(envScene, 0.04);
   pmrem.dispose();
@@ -333,8 +432,8 @@ function buildBambuPeiPlateGroup() {
   cvs.height = sizePx;
   const ctx = cvs.getContext('2d');
 
-  // Matte dark slate textured PEI base
-  ctx.fillStyle = '#202329';
+  // Neutral matte graphite textured PEI base
+  ctx.fillStyle = '#222225';
   ctx.fillRect(0, 0, sizePx, sizePx);
 
   // Subtle deterministic PEI powder grain
@@ -380,7 +479,7 @@ function buildBambuPeiPlateGroup() {
 
   // Center axis crosshairs
   const c = sizePx * 0.5;
-  ctx.strokeStyle = 'rgba(0, 174, 66, 0.42)';
+  ctx.strokeStyle = 'rgba(240, 106, 67, 0.55)';
   ctx.lineWidth = 2;
   ctx.beginPath();
   ctx.moveTo(c - 32, c);
@@ -394,12 +493,12 @@ function buildBambuPeiPlateGroup() {
   ctx.lineWidth = 3;
   ctx.strokeRect(4, 4, sizePx - 8, sizePx - 8);
 
-  ctx.fillStyle = 'rgba(220, 224, 232, 0.36)';
+  ctx.fillStyle = 'rgba(244, 244, 246, 0.36)';
   ctx.font = '600 22px monospace';
   ctx.fillText('256 x 256 mm  PEI', 22, sizePx - 24);
-  ctx.fillStyle = 'rgba(220, 76, 70, 0.72)';
+  ctx.fillStyle = 'rgba(248, 113, 113, 0.78)';
   ctx.fillText('X+', 26, sizePx - 56);
-  ctx.fillStyle = 'rgba(0, 174, 66, 0.72)';
+  ctx.fillStyle = 'rgba(52, 211, 153, 0.78)';
   ctx.fillText('Y+', 64, sizePx - 56);
 
   const tex = new THREE.CanvasTexture(cvs);
@@ -421,7 +520,7 @@ function buildBambuPeiPlateGroup() {
   const frame = new THREE.Mesh(
     new THREE.BoxGeometry(260, 260, 1.6),
     new THREE.MeshStandardMaterial({
-      color: 0x181a1f,
+      color: 0x161618,
       roughness: 0.55,
       metalness: 0.45,
     })
@@ -443,7 +542,7 @@ function setupStudioScene() {
   renderer.localClippingEnabled = true;
 
   scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x18191d);
+  scene.background = new THREE.Color(currentTheme() === 'dark' ? 0x111113 : 0xebebee);
   scene.environment = createStudioEnvironment(renderer);
 
   camera = new THREE.PerspectiveCamera(38, 1, 0.2, 4000);
@@ -457,8 +556,8 @@ function setupStudioScene() {
   controls.maxDistance = 900;
 
   // Neutral calibrated 3-point + hemisphere studio rig
-  const hemi = new THREE.HemisphereLight(0xf3f5f8, 0x262930, 0.42);
-  scene.add(hemi);
+  hemiLight = new THREE.HemisphereLight(0xf6f6f7, 0x242427, 0.45);
+  scene.add(hemiLight);
 
   const keyLight = new THREE.DirectionalLight(0xffffff, 1.25);
   keyLight.position.set(110, -130, 175);
@@ -473,11 +572,11 @@ function setupStudioScene() {
   keyLight.shadow.bias = -0.0008;
   scene.add(keyLight);
 
-  const rimLight = new THREE.DirectionalLight(0xd2e1ff, 0.55);
+  const rimLight = new THREE.DirectionalLight(0xededf0, 0.55);
   rimLight.position.set(-120, 130, 95);
   scene.add(rimLight);
 
-  const fillLight = new THREE.DirectionalLight(0xfff1df, 0.36);
+  const fillLight = new THREE.DirectionalLight(0xfcf8f2, 0.36);
   fillLight.position.set(95, 110, -40);
   scene.add(fillLight);
 
@@ -492,7 +591,7 @@ function setupStudioScene() {
   // 3D surface cursor ring for Brush & Smart Fill
   const ringGeom = new THREE.RingGeometry(0.86, 1.0, 48);
   const ringMat = new THREE.MeshBasicMaterial({
-    color: 0x00c44b,
+    color: currentTheme() === 'dark' ? 0xf06a43 : 0xd94e2a,
     side: THREE.DoubleSide,
     depthTest: true,
     transparent: true,
@@ -506,6 +605,8 @@ function setupStudioScene() {
   heightBandGroup = buildHeightBandHelper();
   heightBandGroup.visible = false;
   scene.add(heightBandGroup);
+
+  applySceneTheme();
 
   const onResize = () => {
     const rect = el.viewportArea.getBoundingClientRect();
@@ -533,12 +634,13 @@ function setupStudioScene() {
 }
 
 function buildHeightBandHelper() {
+  const dark = currentTheme() === 'dark';
   const grp = new THREE.Group();
   const planeGeom = new THREE.PlaneGeometry(1, 1);
   const mat = new THREE.MeshBasicMaterial({
-    color: 0x00ae42,
+    color: dark ? 0xf06a43 : 0xd94e2a,
     transparent: true,
-    opacity: 0.18,
+    opacity: 0.16,
     side: THREE.DoubleSide,
     depthWrite: false,
   });
@@ -546,7 +648,7 @@ function buildHeightBandHelper() {
   const top = new THREE.Mesh(planeGeom, mat);
   const box = new THREE.LineSegments(
     new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1)),
-    new THREE.LineBasicMaterial({ color: 0x00c44b, transparent: true, opacity: 0.72 })
+    new THREE.LineBasicMaterial({ color: dark ? 0xf5805d : 0xc2411f, transparent: true, opacity: 0.72 })
   );
   grp.userData = { bot, top, box };
   grp.add(bot, top, box);
@@ -973,8 +1075,13 @@ function renderSwapHistogram(summary) {
 
   const afterStats = summary?.after_stats || {};
   const profile = afterStats.layer_swap_profile || [];
+  const baseColor = cssVar('--border-strong', '#71717a');
+  const lowColor = cssVar('--ink-3', '#71717a');
+  const medColor = cssVar('--ochre', '#b45309');
+  const highColor = cssVar('--crimson', '#dc2626');
+  const clipColor = cssVar('--accent', '#d94e2a');
   if (!profile.length) {
-    ctx.fillStyle = '#25272d';
+    ctx.fillStyle = baseColor;
     ctx.fillRect(0, h - 2, w, 2);
     return;
   }
@@ -989,11 +1096,11 @@ function renderSwapHistogram(summary) {
     const x = i * barW;
     const y = h - barH;
     if (count <= 1) {
-      ctx.fillStyle = '#383d48';
+      ctx.fillStyle = lowColor;
     } else if (count === 2) {
-      ctx.fillStyle = '#d99326';
+      ctx.fillStyle = medColor;
     } else {
-      ctx.fillStyle = '#dc5b46';
+      ctx.fillStyle = highColor;
     }
     ctx.fillRect(x, y, Math.max(1, barW - 0.6), barH);
   }
@@ -1004,7 +1111,7 @@ function renderSwapHistogram(summary) {
   if (maxLayer > 0 && curLayer < maxLayer) {
     const frac = curLayer / maxLayer;
     const mx = Math.round(frac * w) + 0.5;
-    ctx.strokeStyle = '#00c44b';
+    ctx.strokeStyle = clipColor;
     ctx.lineWidth = 1.5;
     ctx.beginPath();
     ctx.moveTo(mx, 0);
@@ -1576,6 +1683,7 @@ function makePresetOptionsHtml(selectedId, fallbackHex) {
 function renderSpoolRack() {
   el.spoolList.innerHTML = '';
   el.spoolCountTag.textContent = `${state.rack.length} ${state.rack.length === 1 ? 'bay' : 'bays'}`;
+  if (el.ledgerBays) el.ledgerBays.textContent = String(state.rack.length);
 
   state.rack.forEach((slot, idx) => {
     slot.slot_index = idx;
@@ -1907,10 +2015,14 @@ function updateSwapStatsUI(summary) {
   const affLayers = after.swap_affected_layers ?? 0;
   const totalLayers = after.total_layers ?? 0;
 
+  const savedText = timeSavedS > 0 ? formatDuration(timeSavedS) : '0s';
   el.kpiSwaps.textContent = `${afterSwaps}`;
   el.kpiPurge.textContent = `${flushGrams} g`;
-  el.kpiTime.textContent = timeSavedS > 0 ? formatDuration(timeSavedS) : '0s';
+  el.kpiTime.textContent = savedText;
   el.optSummaryTag.textContent = summary.swaps_saved > 0 ? `-${pctSaved}%` : `${afterSwaps} swaps`;
+  if (el.ledgerSwaps) el.ledgerSwaps.textContent = `${afterSwaps}`;
+  if (el.ledgerPurge) el.ledgerPurge.textContent = `${flushGrams} g`;
+  if (el.ledgerSaved) el.ledgerSaved.textContent = savedText;
 
   el.statusSwapLine.textContent = `Swaps: ${beforeSwaps} -> ${afterSwaps} (-${pctSaved}%) | Flush: ${flushGrams} g | Layers: ${affLayers}/${totalLayers}`;
   renderSwapHistogram(summary);
@@ -1978,7 +2090,7 @@ function renderSpoolUsage(summary) {
     } else {
       const sp = document.createElement('span');
       sp.className = 'mono';
-      sp.style.color = 'var(--text-muted)';
+      sp.style.color = 'var(--ink-3)';
       sp.textContent = item.face_count > 0 ? '100%' : '0';
       row.appendChild(sp);
     }
@@ -2514,6 +2626,26 @@ function wireEvents() {
   el.btnCloseShortcuts.addEventListener('click', () => {
     el.shortcutsPopover.hidden = true;
   });
+  if (el.btnThemeToggle) {
+    el.btnThemeToggle.addEventListener('click', () => {
+      applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+    });
+  }
+  window.addEventListener('message', (ev) => {
+    if (ev.origin !== window.location.origin) return;
+    if (ev.data && ev.data.type === 'booyaka:theme') {
+      applyTheme(ev.data.theme, { persist: false, broadcast: false });
+    }
+  });
+  if (window.matchMedia) {
+    window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+      if (!document.documentElement.dataset.theme) {
+        syncThemeUI();
+        applySceneTheme();
+        if (state.lastSwapSummary) renderSwapHistogram(state.lastSwapSummary);
+      }
+    });
+  }
 
   // Left CAD dock
   el.dockToolButtons.forEach((btn) => {
@@ -2838,6 +2970,30 @@ function wireEvents() {
 
   // Keyboard shortcuts
   window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      let handled = false;
+      if (el.shortcutsPopover && !el.shortcutsPopover.hidden) {
+        el.shortcutsPopover.hidden = true;
+        handled = true;
+      }
+      if (el.rackPopover && !el.rackPopover.hidden) {
+        el.rackPopover.hidden = true;
+        handled = true;
+      }
+      const activeTag = (document.activeElement?.tagName || '').toLowerCase();
+      if (!handled && (activeTag === 'input' || activeTag === 'textarea' || activeTag === 'select')) {
+        document.activeElement.blur();
+      }
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key === 'Enter') {
+      if (el.btnAutoPaint && !el.btnAutoPaint.disabled) {
+        ev.preventDefault();
+        el.btnAutoPaint.click();
+      }
+      return;
+    }
+
     const tag = (ev.target?.tagName || '').toLowerCase();
     if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
 
@@ -2850,6 +3006,23 @@ function wireEvents() {
     if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'y') {
       ev.preventDefault();
       performRedo();
+      return;
+    }
+
+    if (ev.key === '/') {
+      ev.preventDefault();
+      if (state.paintMode === 'ai' && el.paintStylePrompt) {
+        if (el.autoPaintSection) el.autoPaintSection.open = true;
+        el.paintStylePrompt.focus();
+      } else {
+        const firstPrompt = el.spoolList?.querySelector('.spool-prompt');
+        if (firstPrompt) firstPrompt.focus();
+      }
+      return;
+    }
+    if (ev.key === '?') {
+      ev.preventDefault();
+      if (el.shortcutsPopover) el.shortcutsPopover.hidden = !el.shortcutsPopover.hidden;
       return;
     }
 
@@ -2884,6 +3057,7 @@ function wireEvents() {
 // Boot
 // ------------------------------------------------------------------
 
+syncThemeUI();
 syncAllRanges();
 setupStudioScene();
 wireEvents();
